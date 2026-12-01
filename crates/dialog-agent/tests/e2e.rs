@@ -61,7 +61,7 @@ async fn next_event(agent: &Agent) -> Event {
 }
 
 fn options(dir: &Path, number: &str, password: &str) -> Options {
-    Options { server_url: server(), number: number.into(), password: password.into(), data_dir: dir.to_path_buf(), device_name: "Agent".into(), auto_read: true }
+    Options { server_url: server(), number: number.into(), password: password.into(), data_dir: dir.to_path_buf(), device_name: "Agent".into(), auto_read: true, allowed: vec![] }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -251,4 +251,357 @@ async fn an_agent_asks_and_a_person_answers() {
     assert_eq!(reply(&mut lines, 6).await["result"], Value::Null);
     tokio::time::timeout(Duration::from_secs(20), served).await.expect("serve ends after close").unwrap();
     ana.shutdown().await;
+}
+
+/// The next message event (answers are skipped).
+async fn next_message(agent: &Agent) -> dialog_agent::Incoming {
+    loop {
+        if let Event::Message(m) = next_event(agent).await {
+            return m;
+        }
+    }
+}
+
+/// A person with sessions on in their conversation with the agent: the agent sees each
+/// message's session (id, title, the first message of a session), its replies land in the
+/// session they answer or the one it names, and it proposes titles that never replace a
+/// title the person typed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_in_sessions() {
+    if server().is_empty() {
+        eprintln!("CHATAPP_E2E_SERVER not set, skipping");
+        return;
+    }
+    let _ = env_logger::builder().try_init();
+    let base = tempfile::tempdir().unwrap();
+    let (agent, registered) = Agent::register(&server(), AGENT_PASSWORD, base.path().join("agent"), "Coding agent").await.unwrap();
+    let ana = person(&base.path().join("ana")).await;
+    let ana_conv = dispatch(&ana, "open_direct_conversation", json!({"account_id": registered.account.account_id})).await.unwrap()["id"].as_str().unwrap().to_string();
+    let send = |text: &'static str| {
+        let (ana, conv) = (&ana, ana_conv.clone());
+        async move { dispatch(ana, "send_message", json!({"conversation_id": conv, "text": text})).await.unwrap() }
+    };
+    let in_session = |sid: String| move |m: &Value| m["session_id"] == json!(sid);
+
+    // Before sessions: nothing about them.
+    send("hello").await;
+    let first = next_message(&agent).await;
+    assert_eq!((first.session_id.clone(), first.session_title.clone(), first.session_new), (None, None, false));
+    let conv = first.conversation_id.clone();
+    agent.send(&conv, "Hi Ana").await.unwrap();
+    wait_message(&ana, &ana_conv, "the agent's hello", |m| m["text"] == "Hi Ana" && m["session_id"].is_null()).await;
+
+    // Ana turns sessions on and starts one: the agent starts from scratch.
+    let on = dispatch(&ana, "sessions_set_enabled", json!({"conversation_id": ana_conv, "enabled": true})).await.unwrap();
+    assert_eq!(on["session"]["legacy"], true);
+    let s1 = dispatch(&ana, "session_new", json!({"conversation_id": ana_conv})).await.unwrap()["session"]["id"].as_str().unwrap().to_string();
+    send("Fix the login bug").await;
+    let m = next_message(&agent).await;
+    assert_eq!((m.session_id.as_deref(), m.session_title.as_deref(), m.session_new), (Some(s1.as_str()), Some("Fix the login bug"), true));
+    // Its reply goes to that session by itself.
+    agent.send(&conv, "On it").await.unwrap();
+    let reply = wait_message(&ana, &ana_conv, "the reply in the session", |m| m["text"] == "On it").await;
+    assert_eq!(reply["session_id"], json!(s1));
+    send("also check the logs").await;
+    let m = next_message(&agent).await;
+    assert_eq!((m.session_id.as_deref(), m.session_new), (Some(s1.as_str()), false));
+
+    // A second session; the agent answers the first one by name meanwhile.
+    let s2 = dispatch(&ana, "session_new", json!({"conversation_id": ana_conv})).await.unwrap()["session"]["id"].as_str().unwrap().to_string();
+    send("Write the release notes").await;
+    let m = next_message(&agent).await;
+    assert_eq!((m.session_id.as_deref(), m.session_title.as_deref(), m.session_new), (Some(s2.as_str()), Some("Write the release notes"), true));
+    agent.send_in(&conv, "Login fixed", Some(&s1)).await.unwrap();
+    wait_message(&ana, &ana_conv, "the named reply", |m| m["text"] == "Login fixed" && in_session(s1.clone())(m)).await;
+    assert_eq!(agent.send_in(&conv, "x", Some("00000000-0000-4000-8000-000000000000")).await.unwrap_err().code, "not_found");
+    let asked = agent.ask(&conv, Request::confirm("Deploy the fix?").in_session(s1.clone())).await.unwrap();
+    let card = wait_message(&ana, &ana_conv, "the request in the first session", |m| m["id"] == json!(asked)).await;
+    assert_eq!(card["session_id"], json!(s1));
+    let current = dispatch(&ana, "get_conversation", json!({"conversation_id": ana_conv})).await.unwrap();
+    assert_eq!(current["session"]["id"], json!(s2), "the open session stays open");
+
+    // Title proposals: applied over an automatic title, never over a typed one.
+    agent.set_session_title(&conv, &s2, "Release notes v2").await.unwrap();
+    let titled = |id: String, title: &'static str, source: &'static str| {
+        let (ana, conv) = (&ana, ana_conv.clone());
+        async move {
+            for _ in 0..150 {
+                let list = dispatch(ana, "sessions_list", json!({"conversation_id": conv})).await.unwrap();
+                if list.as_array().unwrap().iter().any(|s| s["id"] == json!(id) && s["title"] == title && s["title_source"] == source) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("timed out waiting for the title {title}");
+        }
+    };
+    titled(s2.clone(), "Release notes v2", "agent").await;
+    dispatch(&ana, "session_rename", json!({"session_id": s1, "title": "Login"})).await.unwrap();
+    agent.set_session_title(&conv, &s1, "Auth bug").await.unwrap();
+    // Whatever the agent sends after the proposal arrives after it.
+    agent.send_in(&conv, "Proposed a title", Some(&s1)).await.unwrap();
+    wait_message(&ana, &ana_conv, "the message after the proposal", |m| m["text"] == "Proposed a title").await;
+    titled(s1.clone(), "Login", "user").await;
+    assert!(messages(&ana, &ana_conv).await.iter().all(|m| m["text"] != "Auth bug"), "a proposal is not a message");
+    assert_eq!(agent.set_session_title(&conv, "00000000-0000-4000-8000-000000000000", "x").await.unwrap_err().code, "not_found");
+    assert_eq!(agent.set_session_title(&conv, &s1, "  ").await.unwrap_err().code, "invalid_input");
+    // The next message in that session names the title the person chose.
+    send("thanks").await;
+    let m = next_message(&agent).await;
+    assert_eq!((m.session_id.as_deref(), m.session_title.as_deref()), (Some(s2.as_str()), Some("Release notes v2")));
+
+    // The same over the stdin/stdout protocol: the event's fields and the two calls.
+    let (mut to_agent, agent_in) = tokio::io::duplex(1 << 16);
+    let (agent_out, from_agent) = tokio::io::duplex(1 << 16);
+    let agent = Arc::new(agent);
+    let served = tokio::spawn(stdio::serve(agent.clone(), agent_in, agent_out));
+    let mut lines = BufReader::new(from_agent).lines();
+    let mut next_line = async || -> Value {
+        let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line()).await.expect("a line in time").unwrap().expect("the agent is serving");
+        serde_json::from_str(&line).unwrap()
+    };
+    assert_eq!(next_line().await["event"], "ready");
+    dispatch(&ana, "session_open", json!({"conversation_id": ana_conv, "session_id": s1})).await.unwrap();
+    send("one more in the first").await;
+    let event = loop {
+        let v = next_line().await;
+        if v["event"] == "message" {
+            break v;
+        }
+    };
+    assert_eq!((event["session_id"].clone(), event["session_title"].clone(), event["session_new"].clone()), (json!(s1), json!("Login"), json!(false)));
+    let call = |id: i64, method: &str, params: Value| format!("{}\n", json!({"id": id, "method": method, "params": params}));
+    to_agent.write_all(call(1, "send", json!({"to": conv, "text": "over stdio", "session_id": s2})).as_bytes()).await.unwrap();
+    to_agent.write_all(call(2, "set_session_title", json!({"to": conv, "session_id": s2, "title": "Notes"})).as_bytes()).await.unwrap();
+    let mut answered = 0;
+    while answered < 2 {
+        let v = next_line().await;
+        if v["id"] == json!(1) || v["id"] == json!(2) {
+            assert!(v.get("error").is_none(), "{v}");
+            answered += 1;
+        }
+    }
+    let m = wait_message(&ana, &ana_conv, "the stdio message", |m| m["text"] == "over stdio").await;
+    assert_eq!(m["session_id"], json!(s2));
+    titled(s2.clone(), "Notes", "agent").await;
+    to_agent.write_all(call(3, "close", Value::Null).as_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), served).await.expect("serve ends after close").unwrap();
+    ana.shutdown().await;
+}
+
+/// Records the events of a person's app.
+#[derive(Default)]
+struct Recorder(std::sync::Mutex<Vec<(String, Value)>>);
+
+impl EventSink for Recorder {
+    fn emit(&self, event: &str, payload: Value) {
+        self.0.lock().unwrap().push((event.to_string(), payload));
+    }
+}
+
+/// A person's app that records its events; returns (app, account id, number).
+async fn person_recorded(dir: &Path, name: &str, events: Arc<Recorder>) -> (Core, String, String) {
+    std::fs::create_dir_all(dir).unwrap();
+    let core = Core::start(CoreConfig { data_dir: dir.to_path_buf(), db_key: [7u8; 32], default_server_url: server(), platform: "cli".into(), events }).unwrap();
+    let r = dispatch(&core, "register", json!({"server_url": server(), "password": USER_PASSWORD, "device_name": "Phone"})).await.unwrap();
+    dispatch(&core, "confirm_mnemonic_saved", Value::Null).await.unwrap();
+    dispatch(&core, "set_profile", json!({"name": name})).await.unwrap();
+    (core, r["account"]["account_id"].as_str().unwrap().to_string(), r["account"]["number"].as_str().unwrap().to_string())
+}
+
+/// Waits until a recorded event satisfies `check`; returns its payload.
+async fn recorded(events: &Recorder, what: &str, check: impl Fn(&str, &Value) -> bool) -> Value {
+    for _ in 0..150 {
+        if let Some((_, v)) = events.0.lock().unwrap().iter().rev().find(|(e, v)| check(e, v)) {
+            return v.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// A person controls an agent: sees what it is doing, stops it, answers "always", exchanges
+/// files, gets its "/" commands; someone the agent does not allow reaches nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_person_controls_an_agent() {
+    if server().is_empty() {
+        eprintln!("CHATAPP_E2E_SERVER not set, skipping");
+        return;
+    }
+    let _ = env_logger::builder().try_init();
+    let base = tempfile::tempdir().unwrap();
+    let agent_dir = base.path().join("agent");
+    let (agent, registered) = Agent::register(&server(), AGENT_PASSWORD, &agent_dir, "Claude Code").await.unwrap();
+    let number = registered.account.number.clone();
+    agent.close().await;
+    let ana_events = Arc::new(Recorder::default());
+    let (ana, ana_id, ana_number) = person_recorded(&base.path().join("ana"), "Ana", ana_events.clone()).await;
+    let bob = person(&base.path().join("bob")).await;
+
+    // --- who may command the agent --------------------------------------------------------------
+    let bad = Agent::connect(Options { allowed: vec!["@nobody_here_at_all".into()], ..options(&agent_dir, &number, AGENT_PASSWORD) }).await;
+    assert_eq!(bad.err().map(|e| e.code), Some("not_found".into()), "an allowed account that does not exist");
+    let agent = Agent::connect(Options { allowed: vec![ana_number.clone()], ..options(&agent_dir, &number, AGENT_PASSWORD) }).await.unwrap();
+    assert_eq!(agent.allowed(), vec![ana_id.clone()]);
+    let agent_id = registered.account.account_id.clone();
+    let bob_conv = dispatch(&bob, "open_direct_conversation", json!({"account_id": agent_id})).await.unwrap()["id"].as_str().unwrap().to_string();
+    dispatch(&bob, "send_message", json!({"conversation_id": bob_conv, "text": "hi from bob"})).await.unwrap();
+    let ana_conv = dispatch(&ana, "open_direct_conversation", json!({"account_id": agent_id})).await.unwrap()["id"].as_str().unwrap().to_string();
+    // Bob's message arrives first (the server keeps the order per sender only, so wait).
+    let from_bob = async {
+        for _ in 0..150 {
+            let convs = agent.rpc("list_conversations", Value::Null).await.unwrap();
+            if convs.as_array().unwrap().iter().any(|c| c["last_message"]["text"] == "hi from bob") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("Bob's message did not arrive");
+    };
+    from_bob.await;
+    dispatch(&ana, "send_message", json!({"conversation_id": ana_conv, "text": "hello agent"})).await.unwrap();
+    let m = next_message(&agent).await;
+    assert_eq!((m.text.as_deref(), m.from.as_str()), (Some("hello agent"), ana_id.as_str()), "nothing from Bob reaches the program");
+    let conv = m.conversation_id.clone();
+    let convs = agent.rpc("list_conversations", Value::Null).await.unwrap();
+    let bobs = convs.as_array().unwrap().iter().find(|c| c["last_message"]["text"] == "hi from bob").unwrap().clone();
+    assert_eq!(bobs["unread_count"], 1, "and nothing of Bob's is marked read");
+    agent.send(&conv, "Hi Ana").await.unwrap();
+    wait_message(&ana, &ana_conv, "the agent's reply", |m| m["text"] == "Hi Ana").await;
+
+    // --- working status ------------------------------------------------------------------------
+    agent.working(&conv, "Running npm test").await.unwrap();
+    let t = recorded(&ana_events, "the status", |e, v| e == "typing" && v["status"] == "Running npm test").await;
+    assert_eq!((t["typing"].clone(), t["conversation_id"].clone(), t["account_id"].clone()), (json!(true), json!(ana_conv), json!(agent_id)));
+    agent.idle(&conv).await.unwrap();
+    let t = recorded(&ana_events, "the end of the status", |e, v| e == "typing" && v["typing"] == false).await;
+    assert_eq!(t["status"], Value::Null);
+    // A person's typing has no status.
+    dispatch(&ana, "send_typing", json!({"conversation_id": ana_conv, "typing": true})).await.unwrap();
+
+    // --- stop, in a session --------------------------------------------------------------------
+    dispatch(&ana, "sessions_set_enabled", json!({"conversation_id": ana_conv, "enabled": true})).await.unwrap();
+    let s1 = dispatch(&ana, "session_new", json!({"conversation_id": ana_conv})).await.unwrap()["session"]["id"].as_str().unwrap().to_string();
+    dispatch(&ana, "send_message", json!({"conversation_id": ana_conv, "text": "run the tests"})).await.unwrap();
+    let m = next_message(&agent).await;
+    assert_eq!(m.session_id.as_deref(), Some(s1.as_str()));
+    let before = messages_of(&agent, &conv).await;
+    // Bob's stop never reaches the program; Ana's does.
+    dispatch(&bob, "agent_stop", json!({"conversation_id": bob_conv})).await.unwrap();
+    dispatch(&ana, "agent_stop", json!({"conversation_id": ana_conv})).await.unwrap();
+    let e = next_event(&agent).await;
+    assert_eq!(e, Event::Stop { conversation_id: conv.clone(), from: ana_id.clone(), session_id: Some(s1.clone()) });
+    assert_eq!(messages_of(&agent, &conv).await, before, "a stop is not a message");
+    assert!(dispatch(&ana, "agent_stop", json!({"conversation_id": "nope"})).await.is_err());
+
+    // --- "always" on a confirm request -----------------------------------------------------------
+    let id = agent.ask(&conv, Request::confirm("Bash: npm test").with_always()).await.unwrap();
+    let card = wait_message(&ana, &ana_conv, "the request", |m| m["id"] == json!(id)).await;
+    assert_eq!(card["prompt"]["options"], json!([{"id": "approve", "label": ""}, {"id": "always", "label": ""}, {"id": "deny", "label": ""}]));
+    assert_eq!(card["text"], "Bash: npm test\n\n[Approve / Always approve / Deny]");
+    assert_eq!(card["session_id"], json!(s1));
+    assert!(answer(&ana, &id, &["approve", "always"], None).await.is_err());
+    answer(&ana, &id, &["always"], None).await.unwrap();
+    let o = agent.wait(&id, Some(Duration::from_secs(20))).await.unwrap();
+    assert!(o.approved() && o.always(), "{o:?}");
+    assert!(matches!(next_event(&agent).await, Event::Answer(_)));
+
+    // --- files both ways --------------------------------------------------------------------------
+    let report = base.path().join("report.txt");
+    std::fs::write(&report, b"all 42 tests passed\n").unwrap();
+    let sent = agent.send_file(&conv, &report, Some("the report"), None).await.unwrap();
+    let got = wait_message(&ana, &ana_conv, "the agent's file", |m| m["id"] == json!(sent)).await;
+    assert_eq!((got["text"].clone(), got["attachments"][0]["file_name"].clone(), got["session_id"].clone()), (json!("the report"), json!("report.txt"), json!(s1)));
+    let att = got["attachments"][0]["id"].as_str().unwrap().to_string();
+    dispatch(&ana, "download_attachment", json!({"message_id": sent, "attachment_id": att})).await.unwrap();
+    let saved = base.path().join("ana-report.txt");
+    dispatch(&ana, "save_attachment", json!({"message_id": sent, "attachment_id": att, "dest_path": saved.to_string_lossy()})).await.unwrap();
+    assert_eq!(std::fs::read(&saved).unwrap(), b"all 42 tests passed\n");
+    assert_eq!(agent.send_file(&conv, base.path().join("missing.txt"), None, None).await.unwrap_err().code, "not_found");
+    let notes = base.path().join("notes.txt");
+    std::fs::write(&notes, b"please read me").unwrap();
+    dispatch(&ana, "send_message", json!({"conversation_id": ana_conv, "text": "see the file",
+        "attachments": [{"path": notes.to_string_lossy(), "file_name": "notes.txt", "mime": "", "kind": "file"}]})).await.unwrap();
+    let m = next_message(&agent).await;
+    assert_eq!(m.text.as_deref(), Some("see the file"));
+    assert_eq!(m.attachments.len(), 1);
+    let a = &m.attachments[0];
+    assert_eq!((a.file_name.as_str(), a.kind.as_str(), a.size), ("notes.txt", "file", 14));
+    let path = agent.download(&m.message_id, &a.id).await.unwrap();
+    assert!(path.starts_with(&agent_dir), "{}", path.display());
+    assert_eq!(std::fs::read(&path).unwrap(), b"please read me");
+
+    // --- "/" commands ------------------------------------------------------------------------------
+    use dialog_agent::Command;
+    agent.set_commands(&conv, &[Command::new("stop", "Stop the current task"), Command::new("new", "Start clean")]).await.unwrap();
+    let listed = async {
+        for _ in 0..150 {
+            let c = dispatch(&ana, "get_conversation", json!({"conversation_id": ana_conv})).await.unwrap();
+            if c["commands"].as_array().is_some_and(|l| !l.is_empty()) {
+                return c;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the commands did not arrive");
+    }
+    .await;
+    assert_eq!(listed["commands"], json!([{"command": "stop", "description": "Stop the current task"}, {"command": "new", "description": "Start clean"}]));
+    assert!(recorded(&ana_events, "the conversation update", |e, v| e == "conversation_updated" && v["commands"].as_array().is_some_and(|l| l.len() == 2)).await.is_object());
+    assert_eq!(agent.set_commands(&conv, &[Command::new("Bad Command", "")]).await.unwrap_err().code, "invalid_input");
+    agent.set_commands(&conv, &[]).await.unwrap();
+    for _ in 0..150 {
+        let c = dispatch(&ana, "get_conversation", json!({"conversation_id": ana_conv})).await.unwrap();
+        if c["commands"] == json!([]) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(dispatch(&ana, "get_conversation", json!({"conversation_id": ana_conv})).await.unwrap()["commands"], json!([]), "an empty list clears them");
+    assert!(messages(&ana, &ana_conv).await.iter().all(|m| !m["text"].is_null() || !m["attachments"].as_array().unwrap().is_empty() || m["kind"] == "system"), "no empty messages");
+
+    // --- the same over the stdin/stdout protocol ------------------------------------------------------
+    let agent = Arc::new(agent);
+    let (mut to_agent, agent_in) = tokio::io::duplex(1 << 16);
+    let (agent_out, from_agent) = tokio::io::duplex(1 << 16);
+    let served = tokio::spawn(stdio::serve(agent.clone(), agent_in, agent_out));
+    let mut lines = BufReader::new(from_agent).lines();
+    let mut next_line = async || -> Value {
+        let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line()).await.expect("a line in time").unwrap().expect("the agent is serving");
+        serde_json::from_str(&line).unwrap()
+    };
+    let ready = next_line().await;
+    assert_eq!((ready["event"].clone(), ready["allowed"].clone()), (json!("ready"), json!([ana_id])));
+    let call = |id: i64, method: &str, params: Value| format!("{}\n", json!({"id": id, "method": method, "params": params}));
+    to_agent.write_all(call(1, "working", json!({"to": conv, "status": "Edit: src/auth.ts"})).as_bytes()).await.unwrap();
+    recorded(&ana_events, "the status over stdio", |e, v| e == "typing" && v["status"] == "Edit: src/auth.ts").await;
+    to_agent.write_all(call(2, "set_commands", json!({"to": conv, "commands": [{"command": "status", "description": "What runs"}]})).as_bytes()).await.unwrap();
+    to_agent.write_all(call(3, "send_file", json!({"to": conv, "path": report.to_string_lossy(), "caption": "again"})).as_bytes()).await.unwrap();
+    to_agent.write_all(call(4, "ask", json!({"to": conv, "text": "Write src/auth.ts?", "always": true})).as_bytes()).await.unwrap();
+    dispatch(&ana, "agent_stop", json!({"conversation_id": ana_conv})).await.unwrap();
+    let (mut answers, mut stop) = (std::collections::HashMap::new(), None);
+    while answers.len() < 4 || stop.is_none() {
+        let v = next_line().await;
+        if v["event"] == "stop" {
+            stop = Some(v);
+        } else if let Some(id) = v["id"].as_i64() {
+            answers.insert(id, v);
+        }
+    }
+    for (id, v) in &answers {
+        assert!(v.get("error").is_none(), "{id}: {v}");
+    }
+    assert_eq!(stop.unwrap(), json!({"event": "stop", "conversation_id": conv, "from": ana_id, "session_id": s1}));
+    let rid = answers[&4]["result"]["request_id"].as_str().unwrap().to_string();
+    let card = wait_message(&ana, &ana_conv, "the stdio request", |m| m["id"] == json!(rid)).await;
+    assert_eq!(card["prompt"]["options"].as_array().unwrap().len(), 3);
+    to_agent.write_all(call(5, "idle", json!({"to": conv})).as_bytes()).await.unwrap();
+    to_agent.write_all(call(6, "close", Value::Null).as_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), served).await.expect("serve ends after close").unwrap();
+    for core in [ana, bob] {
+        core.shutdown().await;
+    }
+}
+
+async fn messages_of(agent: &Agent, conv: &str) -> usize {
+    agent.rpc("get_messages", json!({"conversation_id": conv, "limit": 200})).await.unwrap().as_array().unwrap().len()
 }

@@ -203,7 +203,14 @@ impl Inner {
             bot: None,
             assistant_mode: self.assistant_mode_label(&row.id),
             peer_assistant: row.peer_account_id.is_some() && self.peer_assistant_answering(&row.id),
+            sessions_enabled: false,
+            session: None,
+            commands: Vec::new(),
         };
+        if row.peer_account_id.is_some() {
+            (conv.sessions_enabled, conv.session) = self.conversation_sessions(&row.id);
+            conv.commands = self.agent_commands(&row.id);
+        }
         if let Some(peer) = &row.peer_account_id {
             let c = self.contact_model(peer)?;
             conv.title = if *peer == me { format!("{} (You)", c.display_name) } else { c.display_name };

@@ -4,8 +4,8 @@ import test from "node:test";
 import { Agent, AgentError } from "../index.js";
 
 const fake = ["python3", fileURLToPath(new URL("../../testing/fake_agent.py", import.meta.url))];
-const start = (password = "correct horse") =>
-  Agent.start({ binary: fake, password, number: "1234 5678 9012 3456", server: "http://127.0.0.1:1", dataDir: "unused" });
+const start = (password = "correct horse", extra = {}) =>
+  Agent.start({ binary: fake, password, number: "1234 5678 9012 3456", server: "http://127.0.0.1:1", dataDir: "unused", ...extra });
 
 test("asks and reads outcomes", async () => {
   const agent = await start();
@@ -42,4 +42,44 @@ test("errors carry a code", async () => {
   await assert.rejects(agent.outcome("nothing"), (e) => e.code === "not_found");
   await agent.close();
   await assert.rejects(start("wrong"), (e) => e instanceof AgentError && e.code === "invalid_password");
+});
+
+test("sessions", async () => {
+  const agent = await start();
+  const message = await new Promise((resolve) => agent.on("message", resolve));
+  assert.deepEqual([message.session_id, message.session_title, message.session_new], ["s1", "Plan", true]);
+  assert.equal(await agent.send("c1", "abc", "s1"), "m3@s1");
+  assert.equal(await agent.send("c1", "abc"), "m3");
+  const id = await agent.ask("c1", { text: "approve", sessionId: "s1" });
+  assert.ok(id.endsWith("@s1"));
+  assert.ok((await agent.wait(id)).approved);
+  assert.equal(await agent.setSessionTitle("c1", "s1", "Release plan"), undefined);
+  await assert.rejects(agent.setSessionTitle("c1", "s9", "x"), (e) => e.code === "not_found");
+  await assert.rejects(agent.setSessionTitle("c1", "s1", "  "), (e) => e.code === "invalid_input");
+  await agent.close();
+});
+
+test("controlling an agent", async () => {
+  const agent = await start("correct horse", { allowed: ["@ana"] });
+  assert.deepEqual(agent.allowed, ["u1"]);
+  const seen = [];
+  const stopped = new Promise((resolve) => agent.on("stop", resolve));
+  agent.on("message", (m) => seen.push(m));
+  const stop = await stopped;
+  assert.deepEqual(stop, { conversation_id: "c1", from: "u1", session_id: "s1" });
+  assert.deepEqual(seen.map((m) => m.from), ["u1"], "nothing from Bob");
+  assert.equal(seen[0].attachments[0].file_name, "notes.txt");
+  assert.ok((await agent.download("m0", "m0-0")).endsWith("notes.txt"));
+  assert.equal(await agent.working("c1", "Running npm test"), undefined);
+  assert.equal(await agent.idle("c1"), undefined);
+  assert.equal(await agent.sendFile("c1", fake[1], "the fake", "s1"), "f-fake_agent.py@s1");
+  await assert.rejects(agent.sendFile("c1", "/no/such/file"), (e) => e.code === "not_found");
+  await agent.setCommands("c1", [{ command: "stop", description: "Stop the task" }, ["new", "Start clean"]]);
+  await assert.rejects(agent.setCommands("c1", [["Bad Command", ""]]), (e) => e.code === "invalid_input");
+  const always = await agent.askAndWait("c1", { text: "always allow Bash?", always: true });
+  assert.ok(always.approved && always.always);
+  const once = await agent.askAndWait("c1", "approve once");
+  assert.ok(once.approved && !once.always);
+  await agent.close();
+  await assert.rejects(start("correct horse", { allowed: ["@nobody"] }), (e) => e.code === "not_found");
 });

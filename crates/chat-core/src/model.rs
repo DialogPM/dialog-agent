@@ -168,6 +168,36 @@ pub struct Conversation {
     pub assistant_mode: Option<String>,
     /// Direct chats: the latest incoming message was written by the peer's assistant.
     pub peer_assistant: bool,
+    /// Sessions are on in this conversation (engine/sessions.rs).
+    pub sessions_enabled: bool,
+    /// The current session while sessions are on, else null.
+    pub session: Option<Session>,
+    /// The "/" commands the peer (an agent) offers here (engine/agent_control.rs); empty when
+    /// none. A Bot API bot's stay in `bot.commands`.
+    pub commands: Vec<BotCommand>,
+}
+
+/// A session of a direct conversation (engine/sessions.rs).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Session {
+    pub id: String,
+    pub conversation_id: String,
+    /// "" while untitled (the UI shows its own word; for `legacy`, "Earlier conversation").
+    pub title: String,
+    /// "auto" | "agent" | "user"
+    pub title_source: String,
+    pub pinned: bool,
+    /// Holds the messages from before sessions were turned on.
+    pub legacy: bool,
+    pub created_at: i64,
+    /// Time of its latest message (ms); `created_at` while empty.
+    pub updated_at: i64,
+    pub message_count: i64,
+    pub unread_count: i64,
+    /// First line of the latest message; with a search query, the text around the match
+    /// (null when the title matched).
+    pub snippet: Option<String>,
+    pub current: bool,
 }
 
 /// A command a bot offers after "/".
@@ -407,6 +437,9 @@ pub struct Message {
     /// question and its options; `text` holds the same as plain text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<PromptView>,
+    /// The session this message belongs to (engine/sessions.rs); null: none (with sessions
+    /// on, it belongs to the legacy session).
+    pub session_id: Option<String>,
 }
 
 /// A structured request as the UI and the agent SDK see it.
@@ -449,6 +482,9 @@ pub struct PromptSendRequest {
     /// Seconds until the request expires; absent or 0: it never does.
     #[serde(default)]
     pub expires_in: Option<i64>,
+    /// The session to send into (as `SendMessageRequest.session_id`).
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -702,6 +738,11 @@ pub struct SendMessageRequest {
     /// (engine/assistant). The assistant label itself can never be set from here.
     #[serde(default)]
     pub wants_human: bool,
+    /// Sessions (engine/sessions.rs): the session to send into instead of the default (our
+    /// current session with sessions on; else the peer's session we answer). One of ours, or
+    /// one the peer used in this conversation.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 /// `Option<Option<T>>` helper: distinguishes "absent" from "null".
@@ -808,6 +849,9 @@ pub struct TypingEventPayload {
     pub account_id: String,
     pub sender_name: String,
     pub typing: bool,
+    /// What the sender (an agent) is doing while typing (engine/agent_control.rs); null for
+    /// ordinary typing.
+    pub status: Option<String>,
 }
 
 /// One version of an edited message (see engine/edits.rs).

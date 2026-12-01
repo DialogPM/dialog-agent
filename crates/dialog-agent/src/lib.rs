@@ -22,6 +22,13 @@
 //! # Ok(()) }
 //! ```
 //!
+//! **Sessions.** A person may keep separate sessions (threads) in their conversation with the
+//! agent. Each [`Incoming`] then names its session (`session_id`, `session_title`) and says
+//! whether it is the first message of that session the agent sees (`session_new`: start from
+//! scratch). Replies go to the session of the person's latest message by themselves; name
+//! another one with [`Agent::send_in`] or [`Request::in_session`]. The agent may propose a
+//! title with [`Agent::set_session_title`]; a title the person typed is never replaced.
+//!
 //! The local data of the agent (keys, messages) is in `data_dir`, locked with the account
 //! password: nothing is kept in an operating system keystore, and the password is never
 //! written to disk.
@@ -91,12 +98,16 @@ pub struct Options {
     pub device_name: String,
     /// Mark conversations as read when a message arrives (the person sees "read").
     pub auto_read: bool,
+    /// Who may command the agent: account numbers, @usernames or account ids. Empty: anyone.
+    /// Messages and stops from anyone else never reach the program and are not marked read.
+    pub allowed: Vec<String>,
 }
 
 impl Options {
     /// From the environment: `DIALOG_AGENT_SERVER` (default https://chat.dialog.pm),
     /// `DIALOG_AGENT_NUMBER`, `DIALOG_AGENT_PASSWORD`, `DIALOG_AGENT_DATA` (default
-    /// `./dialog-agent-data`), `DIALOG_AGENT_DEVICE` (default "Agent").
+    /// `./dialog-agent-data`), `DIALOG_AGENT_DEVICE` (default "Agent"), `DIALOG_AGENT_ALLOWED`
+    /// (comma separated; default: anyone).
     pub fn from_env() -> Result<Self> {
         let var = |n: &str| std::env::var(n).ok().filter(|v| !v.trim().is_empty());
         Ok(Options {
@@ -106,11 +117,17 @@ impl Options {
             data_dir: var("DIALOG_AGENT_DATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("dialog-agent-data")),
             device_name: var("DIALOG_AGENT_DEVICE").unwrap_or_else(|| "Agent".into()),
             auto_read: true,
+            allowed: parse_allowed(&var("DIALOG_AGENT_ALLOWED").unwrap_or_default()),
         })
     }
 }
 
 pub const DEFAULT_SERVER: &str = "https://chat.dialog.pm";
+
+/// `DIALOG_AGENT_ALLOWED`: comma separated (spaces inside an account number are kept).
+pub fn parse_allowed(v: &str) -> Vec<String> {
+    v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
+}
 
 /// The agent's own account.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +163,12 @@ pub struct Request {
     /// Seconds until the request expires (at most 30 days); None: it stays open.
     #[serde(default)]
     pub expires_in: Option<i64>,
+    /// The person's session to ask in; None: the session of their latest message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// A "confirm" request offers a third answer, "Always approve" (option id `always`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub always: bool,
 }
 
 fn confirm_kind() -> String {
@@ -197,6 +220,35 @@ impl Request {
         self.expires_in = Some(seconds);
         self
     }
+
+    /// Adds "Always approve" to a "confirm" request: the outcome's option is then `approve`,
+    /// `always` or `deny` ([`Outcome::approved`] is true for both of the first two).
+    pub fn with_always(mut self) -> Self {
+        self.always = true;
+        self
+    }
+
+    /// The parameters of `prompt_send`.
+    fn params(&self) -> Value {
+        let mut options = self.options.clone();
+        if self.always && self.kind == "confirm" && !options.iter().any(|o| o.id.as_deref() == Some("always")) {
+            options.push(Choice { id: Some("always".into()), label: String::new() });
+        }
+        let mut v = json!({ "text": self.text, "kind": self.kind, "options": options, "allow_text": self.allow_text });
+        if let Some(e) = self.expires_in {
+            v["expires_in"] = json!(e);
+        }
+        if let Some(s) = &self.session_id {
+            v["session_id"] = json!(s);
+        }
+        v
+    }
+
+    /// Asks in this session of the person's (an [`Incoming::session_id`]).
+    pub fn in_session(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = Some(session_id.into());
+        self
+    }
 }
 
 fn choices(options: &[(&str, &str)]) -> Vec<Choice> {
@@ -224,9 +276,14 @@ impl Outcome {
         self.state == "answered"
     }
 
-    /// The person pressed Approve on a "confirm" request.
+    /// The person pressed Approve (or Always approve) on a "confirm" request.
     pub fn approved(&self) -> bool {
-        self.answered() && self.options.iter().any(|o| o == "approve")
+        self.answered() && self.options.iter().any(|o| o == "approve" || o == "always")
+    }
+
+    /// The person pressed Always approve (a request made [`Request::with_always`]).
+    pub fn always(&self) -> bool {
+        self.answered() && self.options.iter().any(|o| o == "always")
     }
 
     /// The single chosen option, if exactly one was chosen.
@@ -267,6 +324,88 @@ pub struct Incoming {
     /// "text" | "image" | "file" | "voice" | "video" | "location" | "contact"
     pub kind: String,
     pub sent_at: i64,
+    /// The person's session this message belongs to, when they use sessions; None otherwise.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// That session's title (None while it has none).
+    #[serde(default)]
+    pub session_title: Option<String>,
+    /// The first message the agent sees in that session: start from scratch.
+    #[serde(default)]
+    pub session_new: bool,
+    /// Files, pictures, videos, voice messages: fetch one with [`Agent::download`].
+    #[serde(default)]
+    pub attachments: Vec<IncomingAttachment>,
+}
+
+/// An attachment of an [`Incoming`] message.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct IncomingAttachment {
+    pub id: String,
+    pub file_name: String,
+    pub mime: String,
+    pub size: i64,
+    /// "image" | "video" | "voice" | "file"
+    pub kind: String,
+}
+
+/// A "/" command the agent offers the people it talks to.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Command {
+    /// Without the "/": 1-32 characters a-z, 0-9 and _, starting with a letter.
+    pub command: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+impl Command {
+    pub fn new(command: &str, description: &str) -> Self {
+        Command { command: command.into(), description: description.into() }
+    }
+}
+
+fn attachment_kind(mime: &str, message_kind: &str, first: bool) -> String {
+    if first && matches!(message_kind, "image" | "video" | "voice") {
+        return message_kind.to_string();
+    }
+    match mime.split('/').next().unwrap_or_default() {
+        "image" => "image",
+        "video" => "video",
+        _ => "file",
+    }
+    .to_string()
+}
+
+fn incoming_attachments(m: &Value) -> Vec<IncomingAttachment> {
+    let kind = m["kind"].as_str().unwrap_or_default();
+    m["attachments"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    let mime = a["mime"].as_str().unwrap_or_default().to_string();
+                    IncomingAttachment {
+                        id: a["id"].as_str().unwrap_or_default().to_string(),
+                        file_name: a["file_name"].as_str().unwrap_or_default().to_string(),
+                        size: a["size"].as_i64().unwrap_or_default(),
+                        kind: attachment_kind(&mime, kind, i == 0),
+                        mime,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What a file is sent as, from its name.
+fn file_kind(name: &str) -> &'static str {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "heif" => "image",
+        "mp4" | "mov" | "m4v" | "webm" => "video",
+        _ => "file",
+    }
 }
 
 /// What [`Agent::next_event`] returns.
@@ -278,6 +417,8 @@ pub enum Event {
     /// A request of the agent was answered or cancelled. (Expiry has no event: see
     /// [`Agent::wait`].)
     Answer(Outcome),
+    /// The person pressed Stop: end what you are doing for them (in that session, if any).
+    Stop { conversation_id: String, from: String, session_id: Option<String> },
     /// The server no longer accepts this sign-in (removed from the account's devices, account
     /// deleted, signed out elsewhere).
     SignedOut,
@@ -289,8 +430,23 @@ struct Shared {
     changed: Notify,
     /// Requests whose closing was already reported.
     closed: Mutex<HashSet<String>>,
-    /// Incoming messages to mark as read.
-    to_read: mpsc::UnboundedSender<String>,
+    /// Incoming messages to mark as read: (conversation, sender).
+    to_read: mpsc::UnboundedSender<(String, String)>,
+    /// Who may command the agent (account ids); None: anyone. Settled before any event is
+    /// handed out or anything is marked read (`gate`).
+    allowed: std::sync::RwLock<Option<HashSet<String>>>,
+    gate: tokio::sync::watch::Sender<bool>,
+}
+
+impl Shared {
+    fn allows(&self, account_id: &str) -> bool {
+        self.allowed.read().unwrap().as_ref().is_none_or(|a| a.contains(&account_id.to_ascii_lowercase()))
+    }
+
+    fn open(&self, allowed: Option<HashSet<String>>) {
+        *self.allowed.write().unwrap() = allowed;
+        let _ = self.gate.send(true);
+    }
 }
 
 struct Sink(Arc<Shared>);
@@ -309,17 +465,29 @@ impl EventSink for Sink {
                     }
                 } else if payload["is_new_incoming"] == json!(true) && m["kind"] != json!("system") {
                     let conversation_id = m["conversation_id"].as_str().unwrap_or_default().to_string();
-                    let _ = self.0.to_read.send(conversation_id.clone());
+                    let from = m["sender_account_id"].as_str().unwrap_or_default().to_string();
+                    let _ = self.0.to_read.send((conversation_id.clone(), from.clone()));
                     let _ = self.0.events.send(Event::Message(Incoming {
                         message_id: m["id"].as_str().unwrap_or_default().to_string(),
                         conversation_id,
-                        from: m["sender_account_id"].as_str().unwrap_or_default().to_string(),
+                        from,
                         from_name: m["sender_name"].as_str().unwrap_or_default().to_string(),
                         text: m["text"].as_str().map(String::from),
                         kind: m["kind"].as_str().unwrap_or("text").to_string(),
                         sent_at: m["sent_at"].as_i64().unwrap_or_default(),
+                        session_id: m["session_id"].as_str().map(String::from),
+                        session_title: payload["session_title"].as_str().map(String::from),
+                        session_new: payload["session_new"] == json!(true),
+                        attachments: incoming_attachments(m),
                     }));
                 }
+            }
+            "stop_requested" => {
+                let _ = self.0.events.send(Event::Stop {
+                    conversation_id: payload["conversation_id"].as_str().unwrap_or_default().to_string(),
+                    from: payload["account_id"].as_str().unwrap_or_default().to_string(),
+                    session_id: payload["session_id"].as_str().map(String::from),
+                });
             }
             "logged_out" => {
                 let _ = self.0.events.send(Event::SignedOut);
@@ -335,12 +503,16 @@ pub struct Agent {
     shared: Arc<Shared>,
     events: tokio::sync::Mutex<mpsc::UnboundedReceiver<Event>>,
     reader: tokio::task::JoinHandle<()>,
+    data_dir: PathBuf,
 }
 
-fn start(data_dir: &std::path::Path, server_url: &str, auto_read: bool) -> Result<(Core, Arc<Shared>, mpsc::UnboundedReceiver<Event>, tokio::task::JoinHandle<()>)> {
+type Started = (Core, Arc<Shared>, mpsc::UnboundedReceiver<Event>, tokio::task::JoinHandle<()>);
+
+fn start(data_dir: &std::path::Path, server_url: &str, auto_read: bool) -> Result<Started> {
     let (tx, rx) = mpsc::unbounded_channel();
-    let (read_tx, mut read_rx) = mpsc::unbounded_channel::<String>();
-    let shared = Arc::new(Shared { events: tx, changed: Notify::new(), closed: Mutex::default(), to_read: read_tx });
+    let (read_tx, mut read_rx) = mpsc::unbounded_channel::<(String, String)>();
+    let (gate, mut gate_rx) = tokio::sync::watch::channel(false);
+    let shared = Arc::new(Shared { events: tx, changed: Notify::new(), closed: Mutex::default(), to_read: read_tx, allowed: Default::default(), gate });
     let core = Core::start(CoreConfig {
         data_dir: data_dir.to_path_buf(),
         // Only for data that is not locked yet; signing in locks it with the password.
@@ -350,9 +522,14 @@ fn start(data_dir: &std::path::Path, server_url: &str, auto_read: bool) -> Resul
         events: Arc::new(Sink(shared.clone())),
     })?;
     let reader_core = core.clone();
+    let reader_shared = shared.clone();
     let reader = tokio::spawn(async move {
-        while let Some(conversation_id) = read_rx.recv().await {
-            if auto_read {
+        // Nothing is marked read before it is settled who may command the agent.
+        if gate_rx.wait_for(|open| *open).await.is_err() {
+            return;
+        }
+        while let Some((conversation_id, from)) = read_rx.recv().await {
+            if auto_read && reader_shared.allows(&from) {
                 let _ = dispatch(&reader_core, "mark_read", json!({ "conversation_id": conversation_id })).await;
             }
         }
@@ -386,7 +563,8 @@ impl Agent {
                 return Err(e.into());
             }
         };
-        let agent = Agent { core, shared, events: tokio::sync::Mutex::new(rx), reader };
+        shared.open(None);
+        let agent = Agent { core, shared, events: tokio::sync::Mutex::new(rx), reader, data_dir };
         let account = agent.me().await?;
         let recovery_phrase = registered["mnemonic"].as_array().map(|w| w.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
         Ok((agent, Registered { account, recovery_phrase }))
@@ -419,7 +597,7 @@ impl Agent {
             core.shutdown().await;
             return Err(e.into());
         }
-        let agent = Agent { core, shared, events: tokio::sync::Mutex::new(rx), reader };
+        let agent = Agent { core, shared, events: tokio::sync::Mutex::new(rx), reader, data_dir: o.data_dir.clone() };
         // Messages that waited on the server arrive right after the connection opens.
         for _ in 0..50 {
             if dispatch(&agent.core, "get_connection_state", Value::Null).await.ok() == Some(json!("online")) {
@@ -427,7 +605,47 @@ impl Agent {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        match agent.resolve_allowed(&o.allowed).await {
+            Ok(allowed) => agent.shared.open(allowed),
+            Err(e) => {
+                agent.close().await;
+                return Err(e);
+            }
+        }
         Ok(agent)
+    }
+
+    /// `Options.allowed` as account ids (None: anyone).
+    async fn resolve_allowed(&self, allowed: &[String]) -> Result<Option<HashSet<String>>> {
+        if allowed.is_empty() {
+            return Ok(None);
+        }
+        let mut ids = HashSet::new();
+        for a in allowed.iter().map(|a| a.trim()).filter(|a| !a.is_empty()) {
+            if looks_like_id(a) {
+                ids.insert(a.to_ascii_lowercase());
+                continue;
+            }
+            let found = self
+                .rpc("find_account", json!({ "query": a }))
+                .await
+                .map_err(|e| Error::new(&e.code, format!("the allowed account \"{a}\" cannot be resolved: {}", e.message)))?;
+            match found["account_id"].as_str() {
+                Some(id) => {
+                    ids.insert(id.to_ascii_lowercase());
+                }
+                None => return Err(Error::new("not_found", format!("the allowed account \"{a}\" was not found"))),
+            }
+        }
+        Ok(Some(ids))
+    }
+
+    /// The account ids that may command the agent (`Options.allowed`, resolved); empty:
+    /// anyone.
+    pub fn allowed(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.shared.allowed.read().unwrap().iter().flatten().cloned().collect();
+        v.sort();
+        v
     }
 
     /// Any command of the engine (crates/chat-core/src/rpc.rs), for what this API leaves out.
@@ -477,17 +695,108 @@ impl Agent {
         conv["id"].as_str().map(String::from).ok_or_else(|| Error::new("internal", "no conversation"))
     }
 
-    /// Sends a text message; returns its id.
+    /// Sends a text message; returns its id. With sessions at the other end, it goes to the
+    /// session of the person's latest message.
     pub async fn send(&self, to: &str, text: &str) -> Result<String> {
+        self.send_in(to, text, None).await
+    }
+
+    /// [`Agent::send`] into a session of the person's (an [`Incoming::session_id`]); None:
+    /// as [`Agent::send`].
+    pub async fn send_in(&self, to: &str, text: &str, session_id: Option<&str>) -> Result<String> {
         let conversation_id = self.conversation_with(to).await?;
-        let m = self.rpc("send_message", json!({ "conversation_id": conversation_id, "text": text })).await?;
+        let m = self.rpc("send_message", json!({ "conversation_id": conversation_id, "text": text, "session_id": session_id })).await?;
         Ok(m["id"].as_str().unwrap_or_default().to_string())
+    }
+
+    /// Shows the person what the agent is doing (its typing indicator with a status, e.g.
+    /// "Running npm test"; at most 120 characters). Their app shows it for about 8 seconds:
+    /// call it again about every 5 seconds while the work goes on, then [`Agent::idle`].
+    pub async fn working(&self, to: &str, status: &str) -> Result<()> {
+        let conversation_id = self.conversation_with(to).await?;
+        self.rpc("send_typing", json!({ "conversation_id": conversation_id, "typing": true, "status": status })).await?;
+        Ok(())
+    }
+
+    /// The work is done: the status goes away.
+    pub async fn idle(&self, to: &str) -> Result<()> {
+        let conversation_id = self.conversation_with(to).await?;
+        self.rpc("send_typing", json!({ "conversation_id": conversation_id, "typing": false })).await?;
+        Ok(())
+    }
+
+    /// Sends a file (pictures and videos show as such); returns the message id.
+    pub async fn send_file(&self, to: &str, path: impl AsRef<std::path::Path>, caption: Option<&str>, session_id: Option<&str>) -> Result<String> {
+        let path = path.as_ref();
+        if !path.is_file() {
+            return Err(Error::new("not_found", format!("no file at {}", path.display())));
+        }
+        let file_name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+        let conversation_id = self.conversation_with(to).await?;
+        let attachment = json!({ "path": path.to_string_lossy(), "file_name": file_name, "mime": "", "kind": file_kind(&file_name) });
+        let m = self
+            .rpc("send_message", json!({ "conversation_id": conversation_id, "text": caption, "attachments": [attachment], "session_id": session_id }))
+            .await?;
+        Ok(m["id"].as_str().unwrap_or_default().to_string())
+    }
+
+    /// Downloads an attachment of a message ([`Incoming::attachments`]) and returns the path of
+    /// a decrypted copy in the agent's data directory (`downloads/`).
+    pub async fn download(&self, message_id: &str, attachment_id: &str) -> Result<PathBuf> {
+        let state = |m: &Value| -> Option<(String, String)> {
+            let a = m["attachments"].as_array()?.iter().find(|a| a["id"] == json!(attachment_id))?;
+            Some((a["file_name"].as_str().unwrap_or_default().to_string(), a["download_state"].as_str().unwrap_or_default().to_string()))
+        };
+        let m = self.message_json(message_id).await?;
+        let (file_name, _) = state(&m).ok_or_else(|| Error::new("not_found", "attachment not found"))?;
+        self.rpc("download_attachment", json!({ "message_id": message_id, "attachment_id": attachment_id })).await?;
+        // An automatic download may still be running: wait for it (up to two minutes).
+        let mut tries = 0;
+        loop {
+            let m = self.message_json(message_id).await?;
+            match state(&m).map(|(_, s)| s).as_deref() {
+                Some("done") => break,
+                Some("downloading") if tries < 1200 => tokio::time::sleep(Duration::from_millis(100)).await,
+                Some("pending") if tries < 1200 => {
+                    self.rpc("download_attachment", json!({ "message_id": message_id, "attachment_id": attachment_id })).await?;
+                }
+                other => return Err(Error::new("network", format!("the download did not finish ({})", other.unwrap_or("unknown")))),
+            }
+            tries += 1;
+        }
+        let dir = self.data_dir.join("downloads").join(safe_name(message_id));
+        std::fs::create_dir_all(&dir).map_err(|e| Error::new("internal", e.to_string()))?;
+        let dest = dir.join(format!("{}-{}", safe_name(attachment_id), safe_name(&file_name)));
+        self.rpc("save_attachment", json!({ "message_id": message_id, "attachment_id": attachment_id, "dest_path": dest.to_string_lossy() })).await?;
+        Ok(dest)
+    }
+
+    async fn message_json(&self, message_id: &str) -> Result<Value> {
+        let id = message_id.to_string();
+        let m = self.core.run(move |i| async move { i.get_message(&id) }).await?;
+        serde_json::to_value(m).map_err(|e| Error::new("internal", e.to_string()))
+    }
+
+    /// The "/" commands the person sees in the conversation's command menu; an empty list
+    /// removes them. At most 50.
+    pub async fn set_commands(&self, to: &str, commands: &[Command]) -> Result<()> {
+        let conversation_id = self.conversation_with(to).await?;
+        self.rpc("agent_set_commands", json!({ "conversation_id": conversation_id, "commands": commands })).await?;
+        Ok(())
+    }
+
+    /// Proposes a title for a session of the person's (1 to 80 characters). Their app shows
+    /// it unless they typed a title themself.
+    pub async fn set_session_title(&self, to: &str, session_id: &str, title: &str) -> Result<()> {
+        let conversation_id = self.conversation_with(to).await?;
+        self.rpc("session_propose_title", json!({ "conversation_id": conversation_id, "session_id": session_id, "title": title })).await?;
+        Ok(())
     }
 
     /// Sends a structured question; returns the request id for [`Agent::wait`].
     pub async fn ask(&self, to: &str, request: Request) -> Result<String> {
         let conversation_id = self.conversation_with(to).await?;
-        let mut req = serde_json::to_value(&request).map_err(|e| Error::new("invalid_input", e.to_string()))?;
+        let mut req = request.params();
         req["conversation_id"] = json!(conversation_id);
         let m = self.rpc("prompt_send", req).await?;
         Ok(m["id"].as_str().unwrap_or_default().to_string())
@@ -537,9 +846,21 @@ impl Agent {
         Outcome::from_message(&m).ok_or_else(|| Error::new("internal", "not a request"))
     }
 
-    /// The next message or answer. None: the agent was closed.
+    /// The next message, stop or answer. None: the agent was closed. Messages and stops from
+    /// accounts outside `Options.allowed` are left out.
     pub async fn next_event(&self) -> Option<Event> {
-        self.events.lock().await.recv().await
+        let mut events = self.events.lock().await;
+        loop {
+            let e = events.recv().await?;
+            let from = match &e {
+                Event::Message(m) => Some(m.from.as_str()),
+                Event::Stop { from, .. } => Some(from.as_str()),
+                _ => None,
+            };
+            if from.is_none_or(|f| self.shared.allows(f)) {
+                return Some(e);
+            }
+        }
     }
 
     /// Stops the engine and closes the local data. The account stays signed in on this
@@ -547,6 +868,17 @@ impl Agent {
     pub async fn close(&self) {
         self.reader.abort();
         self.core.shutdown().await;
+    }
+}
+
+/// A file name part made of safe characters only.
+fn safe_name(s: &str) -> String {
+    let n: String = s.chars().map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).take(120).collect();
+    let n = n.trim_start_matches('.').to_string();
+    if n.is_empty() {
+        "file".into()
+    } else {
+        n
     }
 }
 
@@ -568,6 +900,10 @@ mod tests {
         assert_eq!(o.choice(), Some("approve"));
         assert_eq!((o.text.as_deref(), o.answered_at), (Some("ok"), Some(5)));
         assert!(Outcome::from_message(&json!({"id": "m", "text": "hi"})).is_none());
+        assert!(!o.always());
+        let always = json!({"id": "r3", "prompt": {"state": "answered", "answer": {"options": ["always"], "at": 6}}});
+        let o = Outcome::from_message(&always).unwrap();
+        assert!(o.approved() && o.always());
         let open = json!({"id": "r2", "conversation_id": "c1", "prompt": {"state": "expired", "answer": null}});
         let o = Outcome::from_message(&open).unwrap();
         assert!(!o.answered() && !o.approved() && o.choice().is_none());
@@ -587,5 +923,53 @@ mod tests {
         assert_eq!(v["options"][1], json!({"id": "b", "label": "B"}));
         let parsed: Request = serde_json::from_value(json!({"text": "Ok?"})).unwrap();
         assert_eq!(parsed.kind, "confirm");
+        assert!(v.get("session_id").is_none(), "no session unless named");
+        assert!(v.get("always").is_none());
+        let p = Request::confirm("Run it?").with_always().params();
+        assert_eq!(p["options"], json!([{"id": "always", "label": ""}]));
+        assert!(p.get("always").is_none(), "not a field of prompt_send");
+        let p = Request::confirm_with("Run it?", "Yes", "No").with_always().params();
+        assert_eq!(p["options"].as_array().unwrap().len(), 3);
+        let parsed: Request = serde_json::from_value(json!({"text": "Ok?", "always": true})).unwrap();
+        assert!(parsed.always, "stdio: always=true");
+        let v = serde_json::to_value(Request::confirm("Ok?").in_session("s1")).unwrap();
+        assert_eq!(v["session_id"], "s1");
+    }
+
+    /// The session fields of a `message` event (and of an older event without them).
+    #[test]
+    fn incoming_sessions() {
+        let i = Incoming {
+            message_id: "m".into(),
+            conversation_id: "c".into(),
+            from: "a".into(),
+            from_name: "Ana".into(),
+            text: Some("hi".into()),
+            kind: "text".into(),
+            sent_at: 1,
+            session_id: Some("s1".into()),
+            session_title: Some("Plan".into()),
+            session_new: true,
+            attachments: vec![],
+        };
+        let v = serde_json::to_value(Event::Message(i.clone())).unwrap();
+        assert_eq!((v["event"].as_str(), v["session_id"].as_str(), v["session_title"].as_str(), v["session_new"].as_bool()), (Some("message"), Some("s1"), Some("Plan"), Some(true)));
+        let old: Incoming = serde_json::from_value(json!({"message_id": "m", "conversation_id": "c", "from": "a", "from_name": "Ana", "text": null, "kind": "text", "sent_at": 1})).unwrap();
+        assert_eq!((old.session_id, old.session_title, old.session_new), (None, None, false));
+        let stop = Event::Stop { conversation_id: "c".into(), from: "a".into(), session_id: Some("s".into()) };
+        assert_eq!(serde_json::to_value(stop).unwrap(), json!({"event": "stop", "conversation_id": "c", "from": "a", "session_id": "s"}));
+    }
+
+    #[test]
+    fn attachments_and_files() {
+        let m = json!({"kind": "image", "attachments": [
+            {"id": "m-0", "file_name": "a.jpg", "mime": "image/jpeg", "size": 10},
+            {"id": "m-1", "file_name": "b.pdf", "mime": "application/pdf", "size": 20}]});
+        let a = incoming_attachments(&m);
+        assert_eq!((a[0].kind.as_str(), a[1].kind.as_str(), a[1].size), ("image", "file", 20));
+        assert_eq!((file_kind("x.PNG"), file_kind("clip.mov"), file_kind("notes.txt"), file_kind("noext")), ("image", "video", "file", "file"));
+        assert_eq!(safe_name("../../etc/passwd"), "_.._etc_passwd");
+        assert_eq!(safe_name(""), "file");
+        assert_eq!(parse_allowed(" 1234 5678 9012 3456, @ana ,,"), vec!["1234 5678 9012 3456", "@ana"]);
     }
 }

@@ -2,7 +2,7 @@
 
 Your program talks to people from its own Dialog account, end-to-end encrypted, and asks
 them structured questions. Needs the `dialog-agent` program on `PATH` (or `DIALOG_AGENT_BIN`);
-see the README of the repository for the account, the kinds of requests and the limits.
+see `the README of the repository` for the account, the kinds of requests and the limits.
 
 ```js
 import { Agent } from "dialogpm-agent";
@@ -18,5 +18,14 @@ agent.on("message", async (m) => {
 resolves to a request id at once; `wait(id, timeoutSeconds?)`, `outcome(id)` and `cancel(id)`
 follow it. Events: `message`, `answer`, `signed_out`, `close`. Errors are `AgentError` with
 a stable `code`. Types are in `index.d.ts`.
+
+Sessions (`the README of the repository`): a `message` event has `session_id`, `session_title` and
+`session_new`; `send(to, text, sessionId)` and `ask(to, { ..., sessionId })` name a session,
+`setSessionTitle(to, sessionId, title)` proposes a title.
+
+Controlling the agent (`the README of the repository`): `Agent.start({ allowed: [...] })`, `working(to,
+status)` / `idle(to)`, `agent.on("stop", ...)`, `ask(to, { ..., always: true })` with
+`outcome.always`, `sendFile(to, path, caption)`, `download(messageId, attachmentId)`,
+`setCommands(to, [{ command, description }])`.
 
 Tests: `npm test` (against a stand-in for the program).

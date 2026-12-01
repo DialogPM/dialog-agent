@@ -2,7 +2,7 @@
 
 Your program talks to people from its own Dialog account, end-to-end encrypted, and asks
 them structured questions. Needs the `dialog-agent` program on `PATH` (or `DIALOG_AGENT_BIN`);
-see the README of the repository for the account, the kinds of requests and the limits.
+see `the README of the repository` for the account, the kinds of requests and the limits.
 
 ```python
 from dialog_agent import Agent
@@ -18,5 +18,14 @@ with Agent() as agent:
 variables. `ask` returns a request id at once; `wait(id, timeout=)`, `outcome(id)` and
 `cancel(id)` follow it. `events()` yields `{"event": "message", ...}` and
 `{"event": "answer", ...}` dictionaries. Errors are `AgentError` with a stable `code`.
+
+Sessions (`the README of the repository`): a message event has `session_id`, `session_title` and
+`session_new`; `send(to, text, session_id=)` and `ask(..., session_id=)` name a session,
+`set_session_title(to, session_id, title)` proposes a title.
+
+Controlling the agent (`the README of the repository`): `Agent(allowed=[...])`, `working(to, status)` /
+`idle(to)`, `{"event": "stop", ...}`, `ask(..., always=True)` with `outcome.always`,
+`send_file(to, path, caption)`, `download(message_id, attachment_id)`,
+`set_commands(to, [("stop", "Stop the task")])`.
 
 Tests: `python -m unittest discover -s tests` (against a stand-in for the program).

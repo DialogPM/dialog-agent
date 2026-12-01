@@ -1,10 +1,12 @@
 //! The agent as a child process: one JSON object per line on stdin (calls) and stdout
-//! (answers and events). This is what the libraries in `python/` and `js/` for other languages
-//! talk to; see the README for the protocol.
+//! (answers and events). This is what the libraries in `sdk/agent/` for other languages
+//! talk to; see `the README` for the protocol.
 //!
 //! Call:    `{"id": 1, "method": "ask", "params": {"to": "@ana", "text": "Deploy?"}}`
 //! Answer:  `{"id": 1, "result": {"request_id": "…"}}` or `{"id": 1, "error": {"code": "…", "message": "…"}}`
-//! Event:   `{"event": "message", …}`, `{"event": "answer", …}`, `{"event": "signed_out"}`
+//! Event:   `{"event": "message", …}` (with `session_id`, `session_title`, `session_new`,
+//!          `attachments`), `{"event": "stop", …}`, `{"event": "answer", …}`,
+//!          `{"event": "signed_out"}`
 //!
 //! Calls run concurrently (a `wait` does not hold up the calls after it); answers carry the
 //! id of their call.
@@ -28,8 +30,33 @@ pub async fn call(agent: &Agent, method: &str, p: &Value) -> Result<Value> {
     match method {
         "me" => Ok(serde_json::to_value(agent.me().await?).unwrap_or(Value::Null)),
         "send" => {
-            let id = agent.send(&text_param(p, "to")?, &text_param(p, "text")?).await?;
+            let id = agent.send_in(&text_param(p, "to")?, &text_param(p, "text")?, p["session_id"].as_str()).await?;
             Ok(json!({ "message_id": id }))
+        }
+        "working" => {
+            agent.working(&text_param(p, "to")?, p["status"].as_str().unwrap_or_default()).await?;
+            Ok(Value::Null)
+        }
+        "idle" => {
+            agent.idle(&text_param(p, "to")?).await?;
+            Ok(Value::Null)
+        }
+        "send_file" => {
+            let id = agent.send_file(&text_param(p, "to")?, text_param(p, "path")?, p["caption"].as_str(), p["session_id"].as_str()).await?;
+            Ok(json!({ "message_id": id }))
+        }
+        "download" => {
+            let path = agent.download(&text_param(p, "message_id")?, &text_param(p, "attachment_id")?).await?;
+            Ok(json!({ "path": path.to_string_lossy() }))
+        }
+        "set_commands" => {
+            let commands: Vec<crate::Command> = serde_json::from_value(p["commands"].clone()).map_err(|e| Error::new("invalid_input", format!("`commands`: {e}")))?;
+            agent.set_commands(&text_param(p, "to")?, &commands).await?;
+            Ok(Value::Null)
+        }
+        "set_session_title" => {
+            agent.set_session_title(&text_param(p, "to")?, &text_param(p, "session_id")?, &text_param(p, "title")?).await?;
+            Ok(Value::Null)
         }
         "ask" => {
             let to = text_param(p, "to")?;
@@ -67,7 +94,7 @@ where
     // "ready" is always the first line; what happened while the agent was away follows.
     match agent.me().await {
         Ok(account) => {
-            let _ = out_tx.send(json!({ "event": "ready", "account": account }));
+            let _ = out_tx.send(json!({ "event": "ready", "account": account, "allowed": agent.allowed() }));
         }
         Err(e) => {
             let _ = out_tx.send(json!({ "event": "error", "error": e }));

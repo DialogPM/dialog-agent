@@ -48,6 +48,8 @@ mod vault;
 mod view_once;
 mod profile_key;
 pub mod prompts;
+pub mod sessions;
+pub mod agent_control;
 pub mod aliases;
 pub mod username_link;
 

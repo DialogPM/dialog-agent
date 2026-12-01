@@ -42,6 +42,8 @@ pub const MAX_OPEN_PER_CONVERSATION: i64 = 20;
 const EXPIRY_GRACE_MS: i64 = 60_000;
 
 const KINDS: [&str; 4] = ["confirm", "single", "multi", "text"];
+/// The answers of a "confirm" request ("always": approve, and do not ask again).
+const CONFIRM_IDS: [&str; 3] = ["approve", "always", "deny"];
 
 fn valid_option_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_OPTION_ID_BYTES && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
@@ -71,12 +73,18 @@ pub fn sanitize(p: &Prompt) -> Option<Prompt> {
     }
     let (options, allow_text) = match p.kind.as_str() {
         "confirm" => {
-            // Always the same two answers; the labels may be the sender's own words.
+            // Approve and deny always, "always approve" when the sender offers it, in that
+            // order; the labels may be the sender's own words.
             let label = |id: &str| options.iter().find(|o| o.id == id).map(|o| o.label.clone()).unwrap_or_default();
-            if options.iter().any(|o| o.id != "approve" && o.id != "deny") {
+            if options.iter().any(|o| !CONFIRM_IDS.contains(&o.id.as_str())) {
                 return None;
             }
-            (vec![PromptOption { id: "approve".into(), label: label("approve") }, PromptOption { id: "deny".into(), label: label("deny") }], p.allow_text)
+            let mut out = vec![PromptOption { id: "approve".into(), label: label("approve") }];
+            if options.iter().any(|o| o.id == "always") {
+                out.push(PromptOption { id: "always".into(), label: label("always") });
+            }
+            out.push(PromptOption { id: "deny".into(), label: label("deny") });
+            (out, p.allow_text)
         }
         "text" => (Vec::new(), true),
         _ => {
@@ -94,6 +102,7 @@ pub fn sanitize(p: &Prompt) -> Option<Prompt> {
 fn plain_label(o: &PromptOption) -> &str {
     match (o.label.as_str(), o.id.as_str()) {
         ("", "approve") => "Approve",
+        ("", "always") => "Always approve",
         ("", "deny") => "Deny",
         (l, _) => l,
     }
@@ -263,6 +272,13 @@ impl Inner {
             return Err(CoreError::invalid("too many open requests in this conversation: wait for answers or cancel some"));
         }
         self.accept_on_send(&conv.id)?;
+        let session_id = self.session_for_send(&conv.id, req.session_id.as_deref())?;
+        if let Some(s) = &session_id {
+            self.auto_title_session(&conv.id, s, &prompt.text)?;
+        }
+        if let Some(s) = &session_id {
+            self.announce_session_start(&conv.id, s, now)?;
+        }
         let id = new_id();
         self.insert_message(NewMessage {
             id: id.clone(),
@@ -286,6 +302,7 @@ impl Inner {
             assistant: None,
             wants_human: false,
             assistant_meta: None,
+            session_id,
         })?;
         self.store_prompt(&id, &prompt)?;
         self.enqueue(&Job::Message { message_id: id.clone() })?;
@@ -322,6 +339,7 @@ impl Inner {
             expire_timer: conv.disappearing_seconds,
             body: Some(answer_body(&stored.prompt, &options, text.as_deref())),
             prompt_answer: Some(PromptAnswer { target_id: message_id.to_string(), options, text }),
+            session: self.session_ref_for(&conv.id, self.session_for_send(&conv.id, None)?.as_deref()),
             ..Default::default()
         };
         self.enqueue(&Job::Data { conversation_id: conv.id.clone(), data: dm })?;
@@ -410,6 +428,24 @@ mod tests {
         let p = sanitize(&prompt("confirm", vec![opt("deny", "No way"), opt("approve", "Pay 200 lei")], false)).unwrap();
         assert_eq!(p.options, vec![opt("approve", "Pay 200 lei"), opt("deny", "No way")]);
         assert!(sanitize(&prompt("confirm", vec![opt("maybe", "Maybe")], false)).is_none());
+    }
+
+    /// "Always approve": a third answer of a confirm request, only when the sender offers it.
+    #[test]
+    fn confirm_may_offer_always() {
+        let p = sanitize(&prompt("confirm", vec![opt("deny", ""), opt("always", ""), opt("approve", "")], false)).unwrap();
+        assert_eq!(p.options, vec![opt("approve", ""), opt("always", ""), opt("deny", "")]);
+        assert_eq!(fallback_body(&p), "Deploy to production?\n\n[Approve / Always approve / Deny]");
+        let p = sanitize(&prompt("confirm", vec![opt("always", "Allow Bash for this session")], false)).unwrap();
+        assert_eq!(p.options, vec![opt("approve", ""), opt("always", "Allow Bash for this session"), opt("deny", "")]);
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(clean_answer(&p, &ids(&["always"]), None), Some((ids(&["always"]), None)));
+        assert!(clean_answer(&p, &ids(&["approve", "always"]), None).is_none(), "one answer only");
+        assert_eq!(answer_body(&p, &ids(&["always"]), None), "Allow Bash for this session");
+        let plain = sanitize(&prompt("confirm", vec![], false)).unwrap();
+        assert!(clean_answer(&plain, &ids(&["always"]), None).is_none(), "not offered, not accepted");
+        // An older app reads the request as text and the answer as its body.
+        assert_eq!(answer_body(&sanitize(&prompt("confirm", vec![opt("always", "")], false)).unwrap(), &ids(&["always"]), None), "Always approve");
     }
 
     #[test]

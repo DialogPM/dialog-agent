@@ -4,6 +4,7 @@
 
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { resolve as resolvePath } from "node:path";
 import { createInterface } from "node:readline";
 
 /** A call failed. `code` is stable: invalid_input, not_found, invalid_password, network... */
@@ -26,7 +27,8 @@ function outcomeOf(v) {
     text: v.text ?? null,
     answeredAt: v.answered_at ?? null,
     answered,
-    approved: answered && options.includes("approve"),
+    approved: answered && (options.includes("approve") || options.includes("always")),
+    always: answered && options.includes("always"),
     choice: answered && options.length === 1 ? options[0] : null,
   };
 }
@@ -43,6 +45,8 @@ function requestParams(to, request) {
   }
   const params = { to, text: r.text, kind, options, allow_text: Boolean(r.allowText) };
   if (r.expiresIn) params.expires_in = Math.floor(r.expiresIn);
+  if (r.sessionId) params.session_id = r.sessionId;
+  if (r.always) params.always = true;
   return params;
 }
 
@@ -67,6 +71,8 @@ export class Agent extends EventEmitter {
   }
   /** The agent's own account: { account_id, number, username, name }. */
   account = {};
+  /** The account ids that may command the agent (empty: anyone). */
+  allowed = [];
 
   /** Starts `dialog-agent run` and resolves once it is signed in. */
   static start(options = {}) {
@@ -74,7 +80,7 @@ export class Agent extends EventEmitter {
     return agent.#start(options).then(() => agent);
   }
 
-  #start({ server, number, password, dataDir, binary } = {}) {
+  #start({ server, number, password, dataDir, binary, allowed } = {}) {
     const env = { ...process.env };
     const set = (name, value) => {
       if (value !== undefined) env[`DIALOG_AGENT_${name}`] = value;
@@ -83,6 +89,7 @@ export class Agent extends EventEmitter {
     set("NUMBER", number);
     set("PASSWORD", password);
     set("DATA", dataDir);
+    if (allowed !== undefined) set("ALLOWED", allowed.map((a) => String(a).trim()).join(","));
     const command = binary ?? env.DIALOG_AGENT_BIN ?? "dialog-agent";
     const [program, ...args] = Array.isArray(command) ? command : [command];
     // The password travels in the environment of the child only, never as an argument.
@@ -105,6 +112,7 @@ export class Agent extends EventEmitter {
             return;
           }
           this.account = v.account ?? {};
+          this.allowed = v.allowed ?? [];
           resolve();
           return;
         }
@@ -140,7 +148,7 @@ export class Agent extends EventEmitter {
     else if (this.#backlog.length < 1000) this.#backlog.push([event, payload]);
   }
 
-  /** One call of the protocol (the README of the repository). */
+  /** One call of the protocol (the README). */
   call(method, params = {}) {
     if (this.#closed) return Promise.reject(new AgentError("network", "the agent is closed"));
     const id = ++this.#nextId;
@@ -154,9 +162,49 @@ export class Agent extends EventEmitter {
     return this.call("me");
   }
 
-  /** Sends a text message; resolves to its id. */
-  async send(to, text) {
-    return (await this.call("send", { to, text })).message_id;
+  /** Sends a text message; resolves to its id. When the person uses sessions it goes to the
+   * session of their latest message; `sessionId` (from a message event) names another one. */
+  async send(to, text, sessionId) {
+    const params = { to, text };
+    if (sessionId) params.session_id = sessionId;
+    return (await this.call("send", params)).message_id;
+  }
+
+  /** Shows the person what the agent is doing ("Running npm test", at most 120 characters).
+   * Their app shows it for about 8 seconds: call it again about every 5 seconds while the work
+   * goes on, then `idle`. */
+  async working(to, status) {
+    await this.call("working", { to, status });
+  }
+
+  /** The work is done: the status goes away. */
+  async idle(to) {
+    await this.call("idle", { to });
+  }
+
+  /** Sends a file (pictures and videos show as such); resolves to the message id. */
+  async sendFile(to, path, caption, sessionId) {
+    const params = { to, path: resolvePath(path) };
+    if (caption) params.caption = caption;
+    if (sessionId) params.session_id = sessionId;
+    return (await this.call("send_file", params)).message_id;
+  }
+
+  /** Downloads an attachment of a message (`message.attachments`) into the agent's data
+   * directory; resolves to the path of the file. */
+  async download(messageId, attachmentId) {
+    return (await this.call("download", { message_id: messageId, attachment_id: attachmentId })).path;
+  }
+
+  /** The "/" commands the person sees in the conversation; an empty list removes them. */
+  async setCommands(to, commands) {
+    await this.call("set_commands", { to, commands: commands.map((c) => (Array.isArray(c) ? { command: c[0], description: c[1] ?? "" } : c)) });
+  }
+
+  /** Proposes a title (1 to 80 characters) for a session of the person's. Their app shows it
+   * unless they typed a title themselves. */
+  async setSessionTitle(to, sessionId, title) {
+    await this.call("set_session_title", { to, session_id: sessionId, title });
   }
 
   /** Sends a structured question; resolves to the request id. */
