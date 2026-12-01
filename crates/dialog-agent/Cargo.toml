@@ -1,0 +1,17 @@
+[package]
+name = "dialog-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dialog for AI agents: a program signs in to its own Dialog account, talks to people end-to-end encrypted and asks them structured questions (approve / deny, choices, free text)"
+
+[dependencies]
+chat-core = { path = "../chat-core" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "io-util", "io-std", "signal"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+env_logger = "0.11"
+
+[dev-dependencies]
+tempfile = "3"

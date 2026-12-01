@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dialogpm-agent"
+version = "0.1.0"
+description = "Dialog for AI agents: your program talks to people from its own Dialog account, end-to-end encrypted, and asks them structured questions (approve / deny, choices, text)."
+readme = "README.md"
+license = { text = "AGPL-3.0-only" }
+requires-python = ">=3.10"
+authors = [{ name = "Dialog" }]
+keywords = ["dialog", "agent", "ai", "approval", "human-in-the-loop", "messenger"]
+dependencies = []
+
+[project.urls]
+Homepage = "https://dialog.pm"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+dialog_agent = ["py.typed"]

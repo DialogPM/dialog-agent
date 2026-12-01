@@ -1,0 +1,16 @@
+{
+  "name": "dialogpm-agent",
+  "version": "0.1.0",
+  "description": "Dialog for AI agents: your program talks to people from its own Dialog account, end-to-end encrypted, and asks them structured questions (approve / deny, choices, text).",
+  "keywords": ["dialog", "agent", "ai", "approval", "human-in-the-loop", "messenger"],
+  "homepage": "https://dialog.pm",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": { ".": { "types": "./index.d.ts", "default": "./index.js" } },
+  "files": ["index.js", "index.d.ts", "README.md"],
+  "sideEffects": false,
+  "engines": { "node": ">=20.3" },
+  "scripts": { "test": "node --test test/agent.test.mjs" }
+}
