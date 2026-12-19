@@ -109,3 +109,48 @@ jobs:
       - name: Node.js
         working-directory: js
         run: npm test
+
+  # What a program that links the library does: a crate of its own, outside this workspace and
+  # without its Cargo.lock, that names this repository as a git dependency.
+  as-a-dependency:
+    name: as a git dependency
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install ${{ env.RUST_TOOLCHAIN }} --profile minimal
+          rustup default ${{ env.RUST_TOOLCHAIN }}
+      - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: A program that depends on the library
+        run: |
+          cargo new --bin consumer
+          cd consumer
+          cat >> Cargo.toml <<TOML
+          dialog-agent = { git = "${{ github.server_url }}/${{ github.repository }}", rev = "${{ github.sha }}", features = ["testing"] }
+          tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+          TOML
+          cat > src/main.rs <<'RS'
+          use dialog_agent::{testing, CallOptions, EndReason, Event};
+
+          #[tokio::main]
+          async fn main() {
+              let (person, agent) = testing::pair();
+              let outgoing = person.call(agent.number(), CallOptions::default()).await.unwrap();
+              let Some(Event::Call(incoming)) = agent.next_event().await else { panic!("no call") };
+              let call = agent.answer(&incoming.call_id, CallOptions::default()).await.unwrap();
+              assert!(call.connected().await && outgoing.connected().await);
+              outgoing.send(&vec![1000i16; 16000]);
+              assert_eq!(call.recv().await.unwrap().len(), 320);
+              call.clear();
+              call.drained().await;
+              call.hang_up().await;
+              assert_eq!(call.ended(), Some(EndReason::Hangup));
+              person.close().await;
+              agent.close().await;
+              println!("linked and called");
+          }
+          RS
+          cargo run
