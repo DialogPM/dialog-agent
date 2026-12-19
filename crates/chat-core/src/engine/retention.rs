@@ -35,7 +35,6 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::SystemTime;
 
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -300,9 +299,9 @@ impl Inner {
                 params![d.id, serde_json::to_string(&expired)?],
             )?;
         }
-        let files: Vec<PathBuf> = files.into_iter().filter(|f| f.exists()).collect();
+        let files: Vec<PathBuf> = files.into_iter().filter(|f| crate::platform::fs::exists(f)).collect();
         let n_files = files.len();
-        tokio::task::spawn_blocking(move || {
+        crate::platform::rt::spawn_blocking(move || {
             for f in files {
                 super::view_once::secure_remove(&f);
             }
@@ -341,15 +340,18 @@ impl Inner {
     pub async fn run_media_check(&self) -> Result<MediaCheck> {
         let limit = std::time::Duration::from_millis(self.media_retention_limit_ms().max(0) as u64);
         let messages = self.referenced_message_media()?;
-        let avatars = self.referenced_avatars()?;
-        let now = SystemTime::now();
+        // In use and under no period: avatars, and the files of scheduled messages (kept from
+        // the moment a message is scheduled until it is sent, engine/scheduled.rs).
+        let mut avatars = self.referenced_avatars()?;
+        avatars.extend(self.referenced_scheduled_media()?);
+        let now = crate::platform::time::now();
         let mut stray = Vec::new();
         let mut too_old = Vec::new();
         for dir in [self.media_dir(), self.temp_media_dir()] {
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            let Ok(entries) = crate::platform::fs::read_dir(&dir) else { continue };
             for e in entries.flatten() {
                 let p = e.path();
-                if !p.is_file() || avatars.contains(&p) {
+                if !crate::platform::fs::is_file(&p) || avatars.contains(&p) {
                     continue;
                 }
                 let age = e.metadata().and_then(|m| m.modified()).map(|t| now.duration_since(t).unwrap_or_default()).unwrap_or_default();
@@ -363,7 +365,7 @@ impl Inner {
             }
         }
         let mut removed = stray.len();
-        tokio::task::spawn_blocking(move || {
+        crate::platform::rt::spawn_blocking(move || {
             for f in stray {
                 super::view_once::secure_remove(&f);
             }
@@ -573,12 +575,12 @@ mod tests {
         })
         .unwrap();
         let media = dir.path().join("media");
-        let old = SystemTime::now() - std::time::Duration::from_secs(600);
-        let plant = |name: &str, age: Option<SystemTime>| {
+        let old = crate::platform::time::now() - std::time::Duration::from_secs(600);
+        let plant = |name: &str, age: Option<std::time::SystemTime>| {
             let p = media.join(name);
-            std::fs::write(&p, b"x").unwrap();
+            crate::platform::fs::write(&p, b"x").unwrap();
             if let Some(t) = age {
-                std::fs::File::options().write(true).open(&p).unwrap().set_modified(t).unwrap();
+                crate::platform::fs::File::options().write(true).open(&p).unwrap().set_modified(t).unwrap();
             }
             p
         };
@@ -591,6 +593,60 @@ mod tests {
         assert!(fresh.exists(), "a file being written right now stays");
         let last = core.run(|i| async move { Ok(i.get_media_retention().last_check) }).await.unwrap();
         assert_eq!(last, Some(check));
+    }
+
+    /// The file of a scheduled message's attachment is stored when the message is scheduled,
+    /// long before any message refers to it: neither the media check nor the sweep may take it.
+    #[tokio::test]
+    async fn the_files_of_scheduled_messages_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        struct Nothing;
+        impl crate::engine::EventSink for Nothing {
+            fn emit(&self, _: &str, _: serde_json::Value) {}
+        }
+        let core = crate::engine::Core::start(crate::engine::CoreConfig {
+            data_dir: dir.path().to_path_buf(),
+            db_key: [3u8; 32],
+            default_server_url: String::new(),
+            platform: "test".into(),
+            events: std::sync::Arc::new(Nothing),
+        })
+        .unwrap();
+        let media = dir.path().join("media");
+        // Older than the two minutes a file being written is left alone, and older than the
+        // longest retention period: scheduled months ago for a day still to come.
+        let old = crate::platform::time::now() - std::time::Duration::from_secs(60 * 24 * 3600);
+        let plant = |name: &str| {
+            let p = media.join(name);
+            crate::platform::fs::write(&p, b"x").unwrap();
+            crate::platform::fs::File::options().write(true).open(&p).unwrap().set_modified(old).unwrap();
+            p
+        };
+        let (kept, stray) = (plant("sched-0.jpg"), plant("stray.jpg"));
+        let atts = serde_json::to_string(&vec![StoredAttachment { id: "sched-0".into(), local_path: Some(kept.to_string_lossy().into_owned()), ..full() }]).unwrap();
+        let removed = core
+            .run(move |i| async move {
+                i.db.borrow().conn.execute(
+                    "INSERT INTO scheduled_messages (id, conversation_id, send_at, payload_json, attachments_json, created_at)
+                     VALUES ('sched', 'c', ?1, '{}', ?2, 0)",
+                    params![now_ms() + 86_400_000, atts],
+                )?;
+                let check = i.run_media_check().await?;
+                Ok(check.removed + i.sweep_orphan_media()? as i64)
+            })
+            .await
+            .unwrap();
+        assert!(kept.exists(), "the attachment of a scheduled message was deleted before it was sent");
+        assert!(!stray.exists() && removed == 1, "a file nothing uses still goes");
+        // Once the scheduled message is gone, so is the reason to keep the file.
+        let check = core
+            .run(|i| async move {
+                i.db.borrow().conn.execute("DELETE FROM scheduled_messages", [])?;
+                i.run_media_check().await
+            })
+            .await
+            .unwrap();
+        assert!(!kept.exists() && check.removed == 1);
     }
 
     #[test]

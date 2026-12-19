@@ -89,7 +89,9 @@ struct LinkPayload {
     number: String,
     server_url: String,
     /// What the vault must contain at least (engine/vault.rs): the new device does not have
-    /// to take the server's word for it. Absent from devices of older versions.
+    /// to take the server's word for it, and applies nothing until it has it. Absent from
+    /// devices of older versions only (the server cannot take it out: the payload is sealed
+    /// end to end); the new device then restores as after a sign-in with the password.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vault_floor: Option<super::vault::VaultFloor>,
     /// Entropy of the 24 words, for accounts with a seed passphrase (where the account
@@ -251,7 +253,7 @@ impl Inner {
             if v.payload.is_some() {
                 break v;
             }
-            tokio::time::sleep(POLL_INTERVAL).await;
+            crate::platform::rt::sleep(POLL_INTERVAL).await;
         };
         self.set_link(None);
         let payload = unb64(view.payload.as_deref().unwrap_or_default())?;
@@ -345,7 +347,7 @@ impl Inner {
                 }
                 return Ok(name);
             }
-            tokio::time::sleep(POLL_INTERVAL).await;
+            crate::platform::rt::sleep(POLL_INTERVAL).await;
         }
     }
 
@@ -388,7 +390,8 @@ impl Inner {
             account_id: s.account.account_id.clone(),
             number: s.account.number.clone(),
             server_url: s.account.server_url.clone(),
-            vault_floor: self.vault_write_manifest().await,
+            // Not linked without it (the approval can be tried again).
+            vault_floor: Some(self.vault_write_manifest().await?),
             seed_entropy: self.seed_entropy()?.map(|e| b64(e.0)),
         };
         let sealed = crypto::aead_seal(&link_key(&secret), &serde_json::to_vec(&payload)?, LINK_AAD)?;

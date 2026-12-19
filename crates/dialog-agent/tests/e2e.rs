@@ -605,3 +605,202 @@ async fn a_person_controls_an_agent() {
 async fn messages_of(agent: &Agent, conv: &str) -> usize {
     agent.rpc("get_messages", json!({"conversation_id": conv, "limit": 200})).await.unwrap().as_array().unwrap().len()
 }
+
+/// A tone of `hz` at `rate`, `ms` long.
+#[cfg(feature = "calls")]
+fn tone(hz: f32, rate: u32, ms: u32) -> Vec<i16> {
+    (0..rate * ms / 1000).map(|i| ((i as f32 * hz * std::f32::consts::TAU / rate as f32).sin() * 12000.0) as i16).collect()
+}
+
+/// How much of `pcm` is at `hz`, against its whole energy: near 1 for that tone alone.
+#[cfg(feature = "calls")]
+fn share_at(pcm: &[i16], hz: f32, rate: u32) -> f32 {
+    let w = std::f32::consts::TAU * hz / rate as f32;
+    let (mut s1, mut s2, mut total) = (0f32, 0f32, 0f32);
+    for &x in pcm {
+        let x = x as f32;
+        let s0 = x + 2.0 * w.cos() * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+        total += x * x;
+    }
+    if total == 0.0 {
+        return 0.0;
+    }
+    (s1 * s1 + s2 * s2 - 2.0 * w.cos() * s1 * s2) / (total * pcm.len() as f32 / 2.0)
+}
+
+#[cfg(feature = "calls")]
+async fn heard(call: &dialog_agent::Call, ms: u32) -> Vec<i16> {
+    let want = (call.sample_rate() * ms / 1000) as usize;
+    let mut pcm = Vec::new();
+    while pcm.len() < want {
+        pcm.extend(tokio::time::timeout(Duration::from_secs(15), call.recv()).await.expect("sound in time").expect("the call goes on"));
+    }
+    pcm
+}
+
+/// The next event that is about calls (messages and receipts in between are skipped).
+#[cfg(feature = "calls")]
+async fn next_call_event(agent: &Agent) -> Event {
+    loop {
+        if let e @ (Event::Call(_) | Event::CallConnected { .. } | Event::CallEnded { .. }) = next_event(agent).await {
+            return e;
+        }
+    }
+}
+
+/// The statuses of the call entries of a conversation, oldest first.
+#[cfg(feature = "calls")]
+async fn call_entries(agent: &Agent, conv: &str) -> Vec<String> {
+    let list = agent.rpc("get_messages", json!({"conversation_id": conv, "limit": 200})).await.unwrap();
+    let mut calls: Vec<&Value> = list.as_array().unwrap().iter().filter(|m| m["system"]["type"] == "call").collect();
+    calls.sort_by_key(|m| m["sent_at"].as_i64());
+    calls.iter().map(|m| serde_json::from_str::<Value>(m["system"]["value"].as_str().unwrap()).unwrap()["status"].as_str().unwrap().to_string()).collect()
+}
+
+/// One agent calls another through a real server: the call rings, is answered, each side
+/// hears the other's tone at its own sample rate, one hangs up and both have the call in the
+/// conversation. Then: a call that is declined, one the caller gives up on, and a call
+/// answered over the stdin/stdout protocol.
+#[cfg(feature = "calls")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agents_call_each_other() {
+    use dialog_agent::CallOptions;
+    if server().is_empty() {
+        eprintln!("CHATAPP_E2E_SERVER not set, skipping");
+        return;
+    }
+    let _ = env_logger::builder().try_init();
+    let base = tempfile::tempdir().unwrap();
+    let (robot, r) = Agent::register(&server(), AGENT_PASSWORD, base.path().join("robot"), "Robot").await.unwrap();
+    let (caller, c) = Agent::register(&server(), USER_PASSWORD, base.path().join("caller"), "Caller").await.unwrap();
+    let robot = Arc::new(robot);
+
+    // --- a call that is answered -----------------------------------------------------------
+    let out = caller.call(&r.account.number, CallOptions { sample_rate: 16000 }).await.unwrap();
+    let Event::Call(incoming) = next_call_event(&robot).await else { panic!("expected a ringing call") };
+    assert_eq!((incoming.from.as_str(), incoming.video, incoming.call_id.as_str()), (c.account.account_id.as_str(), false, out.call_id()));
+    assert!(robot.answer("no-such-call", CallOptions::default()).await.is_err());
+    assert_eq!(robot.answer(&incoming.call_id, CallOptions { sample_rate: 44100 }).await.unwrap_err().code, "invalid_input");
+    let taken = robot.answer(&incoming.call_id, CallOptions { sample_rate: 8000 }).await.unwrap();
+    assert!(robot.answer(&incoming.call_id, CallOptions::default()).await.is_err(), "a call is answered once");
+    // Sound queued before the connection is up is played once it is.
+    taken.send(&tone(1000.0, 8000, 4000));
+    out.send(&tone(440.0, 16000, 4000));
+    assert!(taken.connected().await && out.connected().await, "both ends connect");
+    assert_eq!(next_call_event(&robot).await, Event::CallConnected { call_id: incoming.call_id.clone() });
+    assert_eq!(next_call_event(&caller).await, Event::CallConnected { call_id: incoming.call_id.clone() });
+    let (at_robot, at_caller) = tokio::join!(heard(&taken, 2000), heard(&out, 2000));
+    let (a, b) = (share_at(&at_robot[8000..], 440.0, 8000), share_at(&at_caller[16000..], 1000.0, 16000));
+    assert!(a > 0.5, "the robot hears the caller's 440 Hz: {a}");
+    assert!(b > 0.5, "the caller hears the robot's 1000 Hz: {b}");
+    // The person interrupts: what the robot had left to say is dropped.
+    assert!(taken.queued_ms() > 0);
+    taken.clear();
+    assert_eq!(taken.queued_ms(), 0);
+    assert!(robot.active_call(&incoming.call_id).is_some());
+    taken.hang_up().await;
+    assert_eq!(taken.ended().as_deref(), Some("hangup"));
+    assert_eq!(next_call_event(&robot).await, Event::CallEnded { call_id: incoming.call_id.clone(), reason: "hangup".into() });
+    assert_eq!(next_call_event(&caller).await, Event::CallEnded { call_id: incoming.call_id.clone(), reason: "remote_hangup".into() });
+    assert_eq!(out.ended().as_deref(), Some("remote_hangup"));
+    assert!(tokio::time::timeout(Duration::from_secs(5), out.recv()).await.unwrap_or(None).is_none() || out.recv().await.is_none(), "no sound after the end");
+    assert!(robot.active_call(&incoming.call_id).is_none());
+    assert_eq!(call_entries(&robot, &incoming.conversation_id).await, ["answered"]);
+    let caller_conv = caller.conversation_with(&r.account.number).await.unwrap();
+    assert_eq!(call_entries(&caller, &caller_conv).await, ["answered"]);
+
+    // --- declined ----------------------------------------------------------------------------
+    let out = caller.call(&r.account.number, CallOptions::default()).await.unwrap();
+    let Event::Call(incoming) = next_call_event(&robot).await else { panic!("expected a ringing call") };
+    robot.decline(&incoming.call_id).await.unwrap();
+    assert_eq!(next_call_event(&robot).await, Event::CallEnded { call_id: incoming.call_id.clone(), reason: "declined".into() });
+    assert_eq!(next_call_event(&caller).await, Event::CallEnded { call_id: incoming.call_id.clone(), reason: "declined".into() });
+    assert!(!out.connected().await);
+    assert_eq!(out.ended().as_deref(), Some("declined"));
+    assert!(robot.decline(&incoming.call_id).await.is_err());
+
+    // --- the caller gives up while it rings ------------------------------------------------------
+    let out = caller.call(&r.account.number, CallOptions::default()).await.unwrap();
+    let Event::Call(incoming) = next_call_event(&robot).await else { panic!("expected a ringing call") };
+    out.hang_up().await;
+    assert_eq!(next_call_event(&caller).await, Event::CallEnded { call_id: incoming.call_id.clone(), reason: "hangup".into() });
+    assert_eq!(next_call_event(&robot).await, Event::CallEnded { call_id: incoming.call_id.clone(), reason: "cancelled".into() });
+    assert!(robot.answer(&incoming.call_id, CallOptions::default()).await.is_err(), "nothing left to answer");
+    assert_eq!(call_entries(&robot, &incoming.conversation_id).await, ["answered", "declined", "missed"]);
+    assert_eq!(call_entries(&caller, &caller_conv).await, ["answered", "declined", "cancelled"]);
+
+    // --- the robot as a child process: sound as base64 lines -----------------------------------
+    let (mut to_agent, agent_in) = tokio::io::duplex(1 << 20);
+    let (agent_out, from_agent) = tokio::io::duplex(1 << 20);
+    let served = tokio::spawn(stdio::serve(robot.clone(), agent_in, agent_out));
+    let mut lines = BufReader::new(from_agent).lines();
+    let mut next = async || -> Value { serde_json::from_str(&tokio::time::timeout(Duration::from_secs(20), lines.next_line()).await.expect("a line in time").unwrap().unwrap()).unwrap() };
+    let call = |id: u32, method: &str, params: Value| format!("{}\n", json!({"id": id, "method": method, "params": params}));
+    assert_eq!(next().await["event"], "ready");
+    let out = caller.call(&r.account.number, CallOptions { sample_rate: 16000 }).await.unwrap();
+    let ringing = loop {
+        let v = next().await;
+        if v["event"] == "call" {
+            break v;
+        }
+    };
+    assert_eq!((ringing["call_id"].as_str(), ringing["from"].as_str()), (Some(out.call_id()), Some(c.account.account_id.as_str())));
+    let id = out.call_id().to_string();
+    to_agent.write_all(call(1, "call_answer", json!({"call_id": id, "sample_rate": 8000})).as_bytes()).await.unwrap();
+    // Calls run concurrently: sound is written once the answer to `call_answer` is in.
+    let (mut at_robot, mut connected) = (Vec::<i16>::new(), false);
+    loop {
+        let v = next().await;
+        if v["id"] == 1 {
+            assert_eq!(v["result"], json!({"call_id": id, "sample_rate": 8000}), "{v}");
+            break;
+        }
+        connected |= v["event"] == "call_connected";
+    }
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let bytes: Vec<u8> = tone(1000.0, 8000, 4000).iter().flat_map(|s| s.to_le_bytes()).collect();
+    to_agent.write_all(call(2, "call_audio", json!({"call_id": id, "pcm": b64.encode(&bytes)})).as_bytes()).await.unwrap();
+    out.send(&tone(440.0, 16000, 4000));
+    assert!(out.connected().await);
+    let at_caller = heard(&out, 2000).await;
+    assert!(share_at(&at_caller[16000..], 1000.0, 16000) > 0.5, "the caller hears what came in over stdio");
+    while at_robot.len() < 16000 {
+        let v = next().await;
+        if v["id"] == 2 {
+            assert!(v["error"].is_null(), "{v}");
+        } else if v["event"] == "call_connected" {
+            connected = true;
+        } else if v["event"] == "call_audio" {
+            assert_eq!(v["call_id"], json!(id));
+            let raw = b64.decode(v["pcm"].as_str().unwrap()).unwrap();
+            at_robot.extend(raw.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+        }
+    }
+    assert!(connected);
+    assert!(share_at(&at_robot[8000..], 440.0, 8000) > 0.5, "the caller's tone comes out over stdio");
+    to_agent.write_all(call(3, "call_clear", json!({"call_id": id})).as_bytes()).await.unwrap();
+    to_agent.write_all(call(4, "call_hang_up", json!({"call_id": id})).as_bytes()).await.unwrap();
+    loop {
+        let v = next().await;
+        if v["event"] == "call_ended" {
+            assert_eq!((v["call_id"].as_str(), v["reason"].as_str()), (Some(id.as_str()), Some("hangup")));
+            break;
+        }
+    }
+    assert_eq!(next_call_event(&caller).await, Event::CallConnected { call_id: id.clone() });
+    assert_eq!(next_call_event(&caller).await, Event::CallEnded { call_id: id.clone(), reason: "remote_hangup".into() });
+    to_agent.write_all(call(5, "call_audio", json!({"call_id": id, "pcm": ""})).as_bytes()).await.unwrap();
+    loop {
+        let v = next().await;
+        if v["id"] == 5 {
+            assert_eq!(v["error"]["code"], "not_found");
+            break;
+        }
+    }
+    to_agent.write_all(call(6, "close", json!({})).as_bytes()).await.unwrap();
+    served.await.unwrap();
+    caller.close().await;
+}

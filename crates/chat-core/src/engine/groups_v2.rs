@@ -156,7 +156,9 @@ struct StateDto {
 pub struct DecryptedState {
     pub revision: i64,
     pub attributes: Option<GroupMetadata>,
-    pub settings: SettingsBlob,
+    /// None: the blob did not decrypt (not ours, damaged, or replaced by the server). Never
+    /// read as "no rules": see `settings_to_apply` and `set_settings_v2`.
+    pub settings: Option<SettingsBlob>,
     pub only_admins_edit: bool,
     pub only_admins_add: bool,
     /// (account id, role, joined revision)
@@ -179,12 +181,23 @@ fn decrypt_state(params: &GroupSecretParams, st: StateDto) -> DecryptedState {
     DecryptedState {
         revision: st.revision,
         attributes: open_blob(params, ATTRIBUTES_TAG, &st.attributes),
-        settings: open_blob(params, SETTINGS_TAG, &st.settings).unwrap_or_default(),
+        settings: open_blob(params, SETTINGS_TAG, &st.settings),
         only_admins_edit: st.access.attributes == "admin",
         only_admins_add: st.access.members == "admin",
         members,
         pending: st.pending.iter().filter_map(|p| unb64(&p.uid).ok().and_then(|u| decrypt_member(params, &u))).collect(),
     }
+}
+
+/// The rules to store after a sync: the ones just read, or, when the server's blob did not
+/// decrypt, the ones this device already has (`kept`; None for a group it never synced). The
+/// server must not be able to turn off disappearing messages, "only admins send" or hidden
+/// members by handing out a blob that does not open.
+fn settings_to_apply(read: Option<SettingsBlob>, kept: Option<SettingsBlob>) -> SettingsBlob {
+    read.unwrap_or_else(|| {
+        log::error!("group v2: the settings do not decrypt; keeping the ones stored here");
+        kept.unwrap_or_default()
+    })
 }
 
 fn role(admin: bool) -> &'static str {
@@ -359,19 +372,22 @@ impl Inner {
             self.v2_modify_from(group_id, state.revision, vec![json!({ "type": "accept_pending" })]).await?;
             state = self.v2_state(&params).await?;
         }
+        let kept = if state.settings.is_none() { self.group_row(group_id)?.map(|g| g.settings_blob()) } else { None };
+        let settings = settings_to_apply(state.settings.take(), kept);
         let dto = GroupDto {
             group_id: group_id.to_string(),
             revision: state.revision,
             metadata: String::new(),
+            public_name: None,
             avatar_id: state.attributes.as_ref().and_then(|a| a.avatar.as_ref().map(|a| a.cdn_id.clone())),
-            created_by: state.settings.created_by.clone(),
-            created_at: state.settings.created_at,
+            created_by: settings.created_by.clone(),
+            created_at: settings.created_at,
             settings: GroupSettingsDto {
-                only_admins_send: state.settings.only_admins_send,
+                only_admins_send: settings.only_admins_send,
                 only_admins_edit: state.only_admins_edit,
-                disappearing_seconds: state.settings.disappearing_seconds,
-                hide_members: state.settings.hide_members,
-                member_names: Some(if state.settings.member_names.is_empty() { "number".into() } else { state.settings.member_names.clone() }),
+                disappearing_seconds: settings.disappearing_seconds,
+                hide_members: settings.hide_members,
+                member_names: Some(if settings.member_names.is_empty() { "number".into() } else { settings.member_names.clone() }),
             },
             members: state
                 .members
@@ -385,8 +401,9 @@ impl Inner {
         if let Some(m) = md.as_mut() {
             m.invite = None; // invite links are v1-only until stage 5
             m.conference = None; // and so are conferences
+            m.call_link = None; // and call links
         }
-        self.apply_group_state(group_id, &dto, md).await
+        self.apply_group_state(group_id, &dto, md, true).await
     }
 
     async fn v2_modify_from(&self, group_id: &str, revision: i64, actions: Vec<Value>) -> Result<()> {
@@ -422,17 +439,23 @@ impl Inner {
 
     pub(super) async fn set_attributes_v2(&self, group_id: &str, md: &GroupMetadata) -> Result<()> {
         let params = self.v2_params(group_id)?;
-        let md = GroupMetadata { invite: None, conference: None, ..md.clone() };
+        let md = GroupMetadata { invite: None, conference: None, call_link: None, ..md.clone() };
         self.v2_modify(group_id, vec![json!({ "type": "modify_attributes", "blob": seal_blob(&params, ATTRIBUTES_TAG, &md)? })]).await
     }
 
     pub(super) async fn set_settings_v2(&self, group_id: &str, patch: &GroupSettingsPatch) -> Result<()> {
         let params = self.v2_params(group_id)?;
         let state = self.v2_state(&params).await?;
-        let mut blob = state.settings.clone();
+        // A change is made on the rules as they are. With a blob that does not decrypt there
+        // is nothing to build on: sealing the defaults plus the patch would sign away every
+        // other rule as if an admin had chosen so.
+        let Some(current) = state.settings.clone() else {
+            return Err(CoreError::internal("the group's settings could not be read; nothing was changed"));
+        };
+        let mut blob = current.clone();
         blob.apply(patch);
         let mut actions = Vec::new();
-        if blob != state.settings {
+        if blob != current {
             actions.push(json!({ "type": "modify_settings", "blob": seal_blob(&params, SETTINGS_TAG, &blob)? }));
         }
         if let Some(v) = patch.only_admins_edit.filter(|v| *v != state.only_admins_edit) {
@@ -565,7 +588,7 @@ mod tests {
     #[test]
     fn blobs_roundtrip_and_are_typed() {
         let params = secret_params(&crate::crypto::random_bytes::<32>());
-        let md = GroupMetadata { name: "Team".into(), description: "d".into(), avatar: None, invite: None, conference: None };
+        let md = GroupMetadata { name: "Team".into(), description: "d".into(), avatar: None, invite: None, conference: None, call_link: None };
         let sealed = seal_blob(&params, ATTRIBUTES_TAG, &md).unwrap();
         let raw = unb64(&sealed).unwrap();
         assert!(!raw.windows(4).any(|w| w == b"Team"));
@@ -615,7 +638,41 @@ mod tests {
         assert_eq!(d.members, vec![(a, "admin".to_string(), 1)]);
         assert_eq!(d.pending, vec![b]);
         assert_eq!(d.attributes.unwrap().name, "G");
-        assert_eq!(d.settings.disappearing_seconds, 60);
+        assert_eq!(d.settings.unwrap().disappearing_seconds, 60);
         assert!(d.only_admins_edit);
+    }
+
+    /// Settings that do not decrypt are not "default settings": the stored ones stay.
+    #[test]
+    fn unreadable_settings_keep_the_stored_ones() {
+        let params = secret_params(&crate::crypto::random_bytes::<32>());
+        let other = secret_params(&crate::crypto::random_bytes::<32>());
+        let attributes = seal_blob(&params, ATTRIBUTES_TAG, &GroupMetadata { name: "G".into(), ..Default::default() }).unwrap();
+        let state = |settings: &str| -> DecryptedState {
+            let st: StateDto = serde_json::from_value(json!({
+                "revision": 4,
+                "attributes": attributes,
+                "settings": settings,
+                "access": { "attributes": "member", "members": "admin" },
+                "members": [],
+            }))
+            .unwrap();
+            decrypt_state(&params, st)
+        };
+        let rules = SettingsBlob { disappearing_seconds: 3600, only_admins_send: true, hide_members: true, ..Default::default() };
+        // Empty, garbage, another group's blob, and this group's attributes in its place.
+        let foreign = seal_blob(&other, SETTINGS_TAG, &rules).unwrap();
+        for bad in ["", "AAAA", foreign.as_str(), attributes.as_str()] {
+            let d = state(bad);
+            assert!(d.settings.is_none(), "{bad}");
+            assert_eq!(d.attributes.as_ref().unwrap().name, "G");
+            assert_eq!(settings_to_apply(d.settings, Some(rules.clone())), rules);
+        }
+        // A group never synced here has nothing to keep.
+        assert_eq!(settings_to_apply(None, None), SettingsBlob::default());
+        // What decrypts is applied, also when it turns a rule off.
+        let off = SettingsBlob { member_names: "number".into(), ..Default::default() };
+        let d = state(&seal_blob(&params, SETTINGS_TAG, &off).unwrap());
+        assert_eq!(settings_to_apply(d.settings, Some(rules)), off);
     }
 }

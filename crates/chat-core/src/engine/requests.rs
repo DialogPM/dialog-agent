@@ -180,7 +180,7 @@ impl Inner {
             if let Some(gid) = row.group_id.clone() {
                 // Fetch what was held back (the group's avatar).
                 let me = self.clone();
-                tokio::task::spawn_local(async move {
+                crate::platform::rt::spawn_local(async move {
                     if let Err(e) = me.sync_group(&gid, None).await {
                         log::warn!("group sync {gid}: {e}");
                     }
@@ -202,7 +202,7 @@ impl Inner {
             self.enqueue(&Job::Account { account_id: peer.to_string(), content: Content::ProfileUpdated { profile_key: key } })?;
             self.send_presence_subscription();
             let (me2, peer) = (self.clone(), peer.to_string());
-            tokio::task::spawn_local(async move {
+            crate::platform::rt::spawn_local(async move {
                 if let Err(e) = me2.fetch_profile(&peer).await {
                     log::debug!("profile {peer}: {e}");
                 }
@@ -269,9 +269,9 @@ impl Inner {
         };
         for (mid, json) in rows {
             let atts: Vec<StoredAttachment> = serde_json::from_str(&json).unwrap_or_default();
-            for a in atts.into_iter().filter(|a| auto_downloadable(a) && a.download_state == "pending") {
+            for a in atts.into_iter().filter(|a| self.auto_downloadable(a) && a.download_state == "pending") {
                 let (me, mid, aid) = (self.clone(), mid.clone(), a.id);
-                tokio::task::spawn_local(async move {
+                crate::platform::rt::spawn_local(async move {
                     if let Err(e) = me.download_attachment(&mid, &aid).await {
                         log::warn!("download {aid}: {e}");
                     }
@@ -280,11 +280,6 @@ impl Inner {
         }
         Ok(())
     }
-}
-
-/// Attachments downloaded without asking in accepted conversations.
-pub(super) fn auto_downloadable(a: &StoredAttachment) -> bool {
-    (a.kind == "image" || a.kind == "voice") && a.size <= super::receive::AUTO_DOWNLOAD_MAX
 }
 
 #[cfg(test)]
@@ -426,15 +421,5 @@ mod tests {
             .unwrap();
         let accepted: bool = db.conn.query_row("SELECT accepted FROM conversations WHERE id = 'x'", [], |r| r.get(0)).unwrap();
         assert!(accepted);
-    }
-
-    #[test]
-    fn only_small_images_and_voice_download_automatically() {
-        let a = |kind: &str, size: i64| StoredAttachment { kind: kind.into(), size, ..Default::default() };
-        assert!(auto_downloadable(&a("image", 1000)));
-        assert!(auto_downloadable(&a("voice", 1000)));
-        assert!(!auto_downloadable(&a("file", 1000)));
-        assert!(!auto_downloadable(&a("video", 1000)));
-        assert!(!auto_downloadable(&a("image", 64 * 1024 * 1024)));
     }
 }

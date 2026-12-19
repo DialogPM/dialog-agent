@@ -53,6 +53,8 @@ pub enum ErrorCode {
     ConferenceCancelled,
     ConferenceNotOpen,
     RecordingNotAllowed,
+    /// Call links (engine/call_links.rs): the link expired or was deleted.
+    CallLinkEnded,
     /// The account already has as many username aliases as it may (engine/aliases.rs).
     AliasLimit,
     /// Virtual assistant (engine/assistant): the AI provider refused the API key (401/403).
@@ -61,6 +63,12 @@ pub enum ErrorCode {
     AssistantUnreachable,
     /// The provider or connector address is not usable (https only, http for loopback).
     AssistantBadUrl,
+    /// "Remember the password on this device": the operating system has no secret store to
+    /// keep the key in (engine/local_lock.rs). Nothing was saved.
+    KeystoreUnavailable,
+    /// The identity key in a scanned code, link or contact card is not the key of the account
+    /// (engine/trust.rs): the contact was not added.
+    KeyMismatch,
     /// The operation exists in the contract but not in this version yet.
     NotSupported,
     Internal,
@@ -99,10 +107,13 @@ impl ErrorCode {
             ErrorCode::ConferenceCancelled => "conference_cancelled",
             ErrorCode::ConferenceNotOpen => "conference_not_open",
             ErrorCode::RecordingNotAllowed => "recording_not_allowed",
+            ErrorCode::CallLinkEnded => "call_link_ended",
             ErrorCode::AliasLimit => "alias_limit",
             ErrorCode::AssistantKeyRejected => "assistant_key_rejected",
             ErrorCode::AssistantUnreachable => "assistant_unreachable",
             ErrorCode::AssistantBadUrl => "assistant_bad_url",
+            ErrorCode::KeystoreUnavailable => "keystore_unavailable",
+            ErrorCode::KeyMismatch => "key_mismatch",
             ErrorCode::NotSupported => "not_supported",
             ErrorCode::Internal => "internal",
         }

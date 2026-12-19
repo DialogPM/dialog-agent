@@ -39,7 +39,11 @@ if "DIALOG_AGENT_ALLOWED" in os.environ:
         out({"event": "message", "message_id": "m1", "conversation_id": "c2", "from": "u2", "from_name": "Bob", "text": "hi", "kind": "text", "sent_at": 2,
              "session_id": None, "session_title": None, "session_new": False, "attachments": []})
     out({"event": "stop", "conversation_id": "c1", "from": "u1", "session_id": "s1"})
+# With FAKE_AGENT_CALL set, a call rings: answered, it plays back whatever is written to it.
+if os.environ.get("FAKE_AGENT_CALL"):
+    out({"event": "call", "call_id": "k1", "conversation_id": "c1", "from": "u1", "video": False})
 status = {}
+calls = {}
 
 
 def outcome(rid):
@@ -105,6 +109,39 @@ def handle(req):
                 r["text"] = "because" if r["params"].get("allow_text") else None
                 out({"event": "answer", **outcome(p["request_id"])})
         return out({"id": rid, "result": outcome(p["request_id"])})
+    if m in ("call_answer", "call"):
+        cid = p.get("call_id") if m == "call_answer" else "k2"
+        if cid not in ("k1", "k2") or cid in calls:
+            return out({"id": rid, "error": {"code": "not_found", "message": "no such ringing call"}})
+        if p.get("sample_rate") not in (8000, 12000, 16000, 24000, 48000):
+            return out({"id": rid, "error": {"code": "invalid_input", "message": "the sample rate is one of 8000, 12000, 16000, 24000, 48000"}})
+        calls[cid] = 0
+        # The sound may come before the answer to the call that started it.
+        if cid == "k2":
+            out({"event": "call_audio", "call_id": cid, "pcm": "AQACAA=="})
+        out({"id": rid, "result": {"call_id": cid, "sample_rate": p["sample_rate"]}})
+        return out({"event": "call_connected", "call_id": cid})
+    if m == "call_decline":
+        if p.get("call_id") != "k1" or "k1" in calls:
+            return out({"id": rid, "error": {"code": "not_found", "message": "no such ringing call"}})
+        calls["k1"] = None
+        out({"id": rid, "result": None})
+        return out({"event": "call_ended", "call_id": "k1", "reason": "declined"})
+    if m in ("call_audio", "call_clear", "call_queued", "call_hang_up"):
+        cid = p.get("call_id")
+        if calls.get(cid) is None:
+            return out({"id": rid, "error": {"code": "not_found", "message": "no such call in progress"}})
+        if m == "call_audio":
+            calls[cid] += 20
+            out({"event": "call_audio", "call_id": cid, "pcm": p["pcm"]})
+        elif m == "call_clear":
+            calls[cid] = 0
+        queued = calls[cid]
+        if m == "call_hang_up":
+            calls[cid] = None
+            out({"id": rid, "result": {"queued_ms": 0}})
+            return out({"event": "call_ended", "call_id": cid, "reason": "hangup"})
+        return out({"id": rid, "result": {"queued_ms": queued}})
     out({"id": rid, "error": {"code": "invalid_input", "message": "unknown method " + str(m)}})
 
 

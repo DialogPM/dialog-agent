@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/chat-core", "crates/dialog-agent"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 authors = ["Dialog contributors"]

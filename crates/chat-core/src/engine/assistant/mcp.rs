@@ -56,10 +56,7 @@ pub struct RemoteTool {
 }
 
 pub fn http_client(timeout: Duration) -> std::result::Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
+    crate::platform::http::client_builder(CONNECT_TIMEOUT, timeout)
         .build()
         .map_err(|e| format!("http client: {e}"))
 }
@@ -71,9 +68,10 @@ pub fn clean_text(s: &str, max: usize) -> String {
 }
 
 /// Reads a body, at most [`MAX_BODY`] bytes.
-pub async fn read_body(mut resp: reqwest::Response) -> std::result::Result<Vec<u8>, String> {
+pub async fn read_body(resp: reqwest::Response) -> std::result::Result<Vec<u8>, String> {
+    let mut body = crate::platform::http::Chunks::new(resp);
     let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| net_text(&e))? {
+    while let Some(chunk) = body.next().await.map_err(|e| net_text(&e))? {
         if buf.len() + chunk.len() > MAX_BODY {
             return Err("the answer is too large".into());
         }
@@ -87,7 +85,7 @@ pub async fn read_body(mut resp: reqwest::Response) -> std::result::Result<Vec<u
 pub fn net_text(e: &reqwest::Error) -> String {
     if e.is_timeout() {
         "the connector did not answer in time".into()
-    } else if e.is_connect() {
+    } else if crate::platform::http::is_connect(e) {
         "cannot reach the connector".into()
     } else {
         "the connection to the connector failed".into()
@@ -264,7 +262,8 @@ fn find_response(v: &Value, id: i64) -> std::result::Result<Value, McpError> {
 
 /// Reads server-sent events until the response with `id` arrives (other messages, like
 /// progress notifications or server requests, are skipped).
-async fn read_sse(mut resp: reqwest::Response, id: i64) -> std::result::Result<Value, McpError> {
+async fn read_sse(resp: reqwest::Response, id: i64) -> std::result::Result<Value, McpError> {
+    let mut resp = crate::platform::http::Chunks::new(resp);
     let mut buf: Vec<u8> = Vec::new();
     let mut total = 0usize;
     let mut data = String::new();
@@ -290,7 +289,7 @@ async fn read_sse(mut resp: reqwest::Response, id: i64) -> std::result::Result<V
                 data.push_str(d.strip_prefix(' ').unwrap_or(d));
             }
         }
-        match resp.chunk().await.map_err(|e| McpError::Failed(net_text(&e)))? {
+        match resp.next().await.map_err(|e| McpError::Failed(net_text(&e)))? {
             Some(chunk) => {
                 total += chunk.len();
                 if total > MAX_BODY {
@@ -333,11 +332,12 @@ fn parse_tool(t: &Value) -> Option<RemoteTool> {
     Some(RemoteTool { name: name.to_string(), description: clean_text(description.trim(), MAX_DESCRIPTION), input_schema: schema, read_only, destructive })
 }
 
-/// The default permission of a listed tool: read-only → allow, destructive → block, else ask.
+/// The default permission of a listed tool: destructive → block, else ask. A tool the
+/// connector marks read-only asks too. The assistant answers other people, who write the
+/// messages the model reads, so what a tool returns can end up in a reply to them; and the
+/// mark is the connector's word about itself. Only the owner turns "ask" into "allow".
 pub fn default_permission(t: &RemoteTool) -> &'static str {
-    if t.read_only {
-        "allow"
-    } else if t.destructive {
+    if t.destructive {
         "block"
     } else {
         "ask"
@@ -431,11 +431,11 @@ pub(crate) mod fake {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
-        tokio::spawn(async move {
+        crate::platform::rt::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else { return };
                 let (handler, log) = (handler.clone(), log.clone());
-                tokio::spawn(async move {
+                crate::platform::rt::spawn(async move {
                     let mut buf = Vec::new();
                     let mut tmp = [0u8; 8192];
                     let (head_end, len) = loop {

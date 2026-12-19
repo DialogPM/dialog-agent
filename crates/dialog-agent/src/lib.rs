@@ -44,7 +44,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
 
+#[cfg(feature = "calls")]
+pub mod call;
+/// The connection under a call; public for `examples/call_probe.rs` only.
+#[cfg(feature = "calls")]
+#[doc(hidden)]
+pub mod media;
 pub mod stdio;
+
+#[cfg(feature = "calls")]
+pub use call::{Call, CallOptions, IncomingCall};
 
 /// Why a call failed: `code` is stable ("invalid_password", "not_found", "invalid_input",
 /// "network"...), `message` is for people.
@@ -419,6 +428,19 @@ pub enum Event {
     Answer(Outcome),
     /// The person pressed Stop: end what you are doing for them (in that session, if any).
     Stop { conversation_id: String, from: String, session_id: Option<String> },
+    /// Someone is calling the agent: [`Agent::answer`] or [`Agent::decline`] (see [`call`]).
+    #[cfg(feature = "calls")]
+    Call(IncomingCall),
+    /// The two devices of a call are connected: sound flows.
+    #[cfg(feature = "calls")]
+    CallConnected { call_id: String },
+    /// A call is over. `reason`: "hangup" (the agent ended it), "remote_hangup", "failed" (no
+    /// connection, or it was lost); of a call that rang here and was not answered: "missed",
+    /// "cancelled" (the caller gave up), "declined", "answered_elsewhere"; of a call the agent
+    /// placed: "no_answer", "declined", "busy", "unavailable" (calls turned off),
+    /// "need_permission" (the person has not accepted the conversation).
+    #[cfg(feature = "calls")]
+    CallEnded { call_id: String, reason: String },
     /// The server no longer accepts this sign-in (removed from the account's devices, account
     /// deleted, signed out elsewhere).
     SignedOut,
@@ -436,6 +458,9 @@ struct Shared {
     /// handed out or anything is marked read (`gate`).
     allowed: std::sync::RwLock<Option<HashSet<String>>>,
     gate: tokio::sync::watch::Sender<bool>,
+    /// Call signals of the engine, for `call::Calls`.
+    #[cfg(feature = "calls")]
+    call_signals: mpsc::UnboundedSender<Value>,
 }
 
 impl Shared {
@@ -489,6 +514,10 @@ impl EventSink for Sink {
                     session_id: payload["session_id"].as_str().map(String::from),
                 });
             }
+            #[cfg(feature = "calls")]
+            "call_signal" => {
+                let _ = self.0.call_signals.send(payload);
+            }
             "logged_out" => {
                 let _ = self.0.events.send(Event::SignedOut);
             }
@@ -504,15 +533,55 @@ pub struct Agent {
     events: tokio::sync::Mutex<mpsc::UnboundedReceiver<Event>>,
     reader: tokio::task::JoinHandle<()>,
     data_dir: PathBuf,
+    #[cfg(feature = "calls")]
+    calls: Arc<call::Calls>,
+    #[cfg(feature = "calls")]
+    call_task: tokio::task::JoinHandle<()>,
 }
 
-type Started = (Core, Arc<Shared>, mpsc::UnboundedReceiver<Event>, tokio::task::JoinHandle<()>);
+struct Started {
+    core: Core,
+    shared: Arc<Shared>,
+    events: mpsc::UnboundedReceiver<Event>,
+    reader: tokio::task::JoinHandle<()>,
+    #[cfg(feature = "calls")]
+    call_signals: mpsc::UnboundedReceiver<Value>,
+}
+
+impl Started {
+    fn agent(self, data_dir: PathBuf) -> Agent {
+        #[cfg(feature = "calls")]
+        let (calls, call_task) = call::Calls::start(self.core.clone(), self.shared.clone(), self.call_signals);
+        Agent {
+            core: self.core,
+            shared: self.shared,
+            events: tokio::sync::Mutex::new(self.events),
+            reader: self.reader,
+            data_dir,
+            #[cfg(feature = "calls")]
+            calls,
+            #[cfg(feature = "calls")]
+            call_task,
+        }
+    }
+}
 
 fn start(data_dir: &std::path::Path, server_url: &str, auto_read: bool) -> Result<Started> {
     let (tx, rx) = mpsc::unbounded_channel();
     let (read_tx, mut read_rx) = mpsc::unbounded_channel::<(String, String)>();
     let (gate, mut gate_rx) = tokio::sync::watch::channel(false);
-    let shared = Arc::new(Shared { events: tx, changed: Notify::new(), closed: Mutex::default(), to_read: read_tx, allowed: Default::default(), gate });
+    #[cfg(feature = "calls")]
+    let (call_tx, call_signals) = mpsc::unbounded_channel();
+    let shared = Arc::new(Shared {
+        events: tx,
+        changed: Notify::new(),
+        closed: Mutex::default(),
+        to_read: read_tx,
+        allowed: Default::default(),
+        gate,
+        #[cfg(feature = "calls")]
+        call_signals: call_tx,
+    });
     let core = Core::start(CoreConfig {
         data_dir: data_dir.to_path_buf(),
         // Only for data that is not locked yet; signing in locks it with the password.
@@ -534,7 +603,14 @@ fn start(data_dir: &std::path::Path, server_url: &str, auto_read: bool) -> Resul
             }
         }
     });
-    Ok((core, shared, rx, reader))
+    Ok(Started {
+        core,
+        shared,
+        events: rx,
+        reader,
+        #[cfg(feature = "calls")]
+        call_signals,
+    })
 }
 
 impl Agent {
@@ -542,7 +618,8 @@ impl Agent {
     /// profile name people see. Keep the returned recovery phrase.
     pub async fn register(server_url: &str, password: &str, data_dir: impl Into<PathBuf>, name: &str) -> Result<(Agent, Registered)> {
         let data_dir = data_dir.into();
-        let (core, shared, rx, reader) = start(&data_dir, server_url, true)?;
+        let started = start(&data_dir, server_url, true)?;
+        let core = started.core.clone();
         let made = async {
             let state = dispatch(&core, "get_state", Value::Null).await?;
             if state["account"].is_object() || state["status"] == json!("locked") {
@@ -563,8 +640,8 @@ impl Agent {
                 return Err(e.into());
             }
         };
-        shared.open(None);
-        let agent = Agent { core, shared, events: tokio::sync::Mutex::new(rx), reader, data_dir };
+        started.shared.open(None);
+        let agent = started.agent(data_dir);
         let account = agent.me().await?;
         let recovery_phrase = registered["mnemonic"].as_array().map(|w| w.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
         Ok((agent, Registered { account, recovery_phrase }))
@@ -573,7 +650,8 @@ impl Agent {
     /// Signs in: the first time with the account number and password (this adds a device to
     /// the account), afterwards by opening the local data with the password.
     pub async fn connect(o: Options) -> Result<Agent> {
-        let (core, shared, rx, reader) = start(&o.data_dir, &o.server_url, o.auto_read)?;
+        let started = start(&o.data_dir, &o.server_url, o.auto_read)?;
+        let core = started.core.clone();
         let opened = async {
             let state = dispatch(&core, "get_state", Value::Null).await?;
             if state["status"] == json!("locked") {
@@ -597,7 +675,7 @@ impl Agent {
             core.shutdown().await;
             return Err(e.into());
         }
-        let agent = Agent { core, shared, events: tokio::sync::Mutex::new(rx), reader, data_dir: o.data_dir.clone() };
+        let agent = started.agent(o.data_dir.clone());
         // Messages that waited on the server arrive right after the connection opens.
         for _ in 0..50 {
             if dispatch(&agent.core, "get_connection_state", Value::Null).await.ok() == Some(json!("online")) {
@@ -846,7 +924,38 @@ impl Agent {
         Outcome::from_message(&m).ok_or_else(|| Error::new("internal", "not a request"))
     }
 
-    /// The next message, stop or answer. None: the agent was closed. Messages and stops from
+    /// Answers a ringing call ([`Event::Call`]) with voice. The returned [`Call`] carries the
+    /// sound; it connects a moment later ([`Call::connected`], [`Event::CallConnected`]).
+    #[cfg(feature = "calls")]
+    pub async fn answer(&self, call_id: &str, options: CallOptions) -> Result<Call> {
+        self.calls.answer(call_id, options).await
+    }
+
+    /// Refuses a ringing call.
+    #[cfg(feature = "calls")]
+    pub async fn decline(&self, call_id: &str) -> Result<()> {
+        self.calls.decline(call_id).await
+    }
+
+    /// Calls `to` (as in [`Agent::conversation_with`]) with voice. The call rings there for up
+    /// to a minute; [`Call::connected`] says whether the person answered, [`Call::ended`] why
+    /// not. A person who has not accepted the agent's conversation hears only the first few
+    /// calls ring.
+    #[cfg(feature = "calls")]
+    pub async fn call(&self, to: &str, options: CallOptions) -> Result<Call> {
+        let conversation_id = self.conversation_with(to).await?;
+        let conv = self.rpc("get_conversation", json!({ "conversation_id": conversation_id })).await?;
+        let account_id = conv["peer_account_id"].as_str().ok_or_else(|| Error::new("invalid_input", "calls are with one person, not with a group"))?;
+        self.calls.place(account_id, &conversation_id, options).await
+    }
+
+    /// The call in progress with this id, if any.
+    #[cfg(feature = "calls")]
+    pub fn active_call(&self, call_id: &str) -> Option<Call> {
+        self.calls.get(call_id)
+    }
+
+    /// The next message, stop, answer or call event. None: the agent was closed. Messages and stops from
     /// accounts outside `Options.allowed` are left out.
     pub async fn next_event(&self) -> Option<Event> {
         let mut events = self.events.lock().await;
@@ -855,6 +964,8 @@ impl Agent {
             let from = match &e {
                 Event::Message(m) => Some(m.from.as_str()),
                 Event::Stop { from, .. } => Some(from.as_str()),
+                #[cfg(feature = "calls")]
+                Event::Call(c) => Some(c.from.as_str()),
                 _ => None,
             };
             if from.is_none_or(|f| self.shared.allows(f)) {
@@ -866,6 +977,11 @@ impl Agent {
     /// Stops the engine and closes the local data. The account stays signed in on this
     /// directory: the next [`Agent::connect`] opens it with the password.
     pub async fn close(&self) {
+        #[cfg(feature = "calls")]
+        {
+            self.calls.close_all().await;
+            self.call_task.abort();
+        }
         self.reader.abort();
         self.core.shutdown().await;
     }

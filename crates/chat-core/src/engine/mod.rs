@@ -8,16 +8,25 @@
 mod account;
 pub mod assistant;
 mod attachments;
+pub mod attachment_backfill;
+pub mod backup;
 mod attest;
 mod bots;
 mod call_checks;
 mod call_settings;
+mod call_log;
+pub mod chat_folders;
 mod calls;
+pub mod call_links;
 pub mod conferences;
 pub mod recordings;
 mod default_timer;
+pub mod file_transfers;
 mod dnd;
+pub mod chat_alerts;
+pub mod notification_profiles;
 mod group_calls;
+pub mod sfu_keys;
 mod temporary;
 mod wipe;
 mod zk;
@@ -26,6 +35,7 @@ mod conversations;
 mod edits;
 pub mod export;
 mod integrity;
+mod group_admin;
 mod groups;
 mod groups_v2;
 pub mod group_bans;
@@ -33,20 +43,30 @@ pub mod invites;
 pub mod keytrans;
 mod link;
 mod media;
+pub mod media_settings;
+mod private_replies;
 pub(crate) mod local_lock;
 mod marks;
 mod messages;
 mod net;
 pub mod operator;
+pub mod passkey;
 mod receive;
 mod requests;
 pub mod retention;
 mod sealed;
 pub mod security;
+pub mod sensitive;
+mod scheduled;
 mod send;
+pub mod trust;
 mod vault;
-mod view_once;
+pub mod view_once;
+pub mod screen_capture;
 mod profile_key;
+pub mod polls;
+pub mod live_location;
+pub mod maps;
 pub mod prompts;
 pub mod sessions;
 pub mod agent_control;
@@ -64,7 +84,7 @@ use std::sync::Arc;
 use libsignal_protocol::{DeviceId, ProtocolAddress};
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot, Notify};
-use tokio::task::JoinHandle;
+use crate::platform::rt::JoinHandle;
 
 use crate::api::{ApiClient, RecipientDto};
 use crate::crypto::{AccountKeys, AccountSecret};
@@ -73,11 +93,12 @@ use crate::error::{CoreError, ErrorCode, Result};
 use crate::model::AccountInfo;
 use crate::store::SignalStore;
 
-pub use call_settings::{CallSettings, CallSettingsPatch};
-pub use calls::{CallSignalRequest, RecordCallRequest};
+pub use call_settings::{CallSettings, CallSettingsPatch, LowData};
+pub use call_log::{CallLogDeleteRequest, CallLogEntry, CallLogRequest, CallLogState};
+pub use calls::{CallFeedbackRequest, CallSignalRequest, RecordCallRequest};
 pub use default_timer::DefaultDisappearing;
 pub use dnd::{DndState, DND_FOREVER};
-pub use group_calls::{GroupCallInfo, GroupCallJoinRequest, GroupCallRecordingRequest, GroupCallSignalRequest, GroupCallStartRequest, MAX_PARTICIPANTS as MAX_GROUP_CALL_PARTICIPANTS};
+pub use group_calls::{GroupCallInfo, GroupCallJoinRequest, GroupCallKeyEvent, GroupCallKeyRequest, GroupCallRoomEvent, GroupCallSfuAccess, GroupCallSfuAnswer, GroupCallSfuJoinRequest, SFU_MAX_PARTICIPANTS, GroupCallRecordingRequest, GroupCallSignalRequest, GroupCallStartRequest, MAX_PARTICIPANTS as MAX_GROUP_CALL_PARTICIPANTS};
 pub use net::ConnState;
 
 /// Receives events for the UI (implemented by the Tauri shell).
@@ -108,13 +129,119 @@ pub struct Core {
     stopped: Arc<std::sync::Mutex<Option<oneshot::Receiver<()>>>>,
 }
 
+/// A process that exits while an engine thread is closing its database crashed now and then:
+/// the database library frees its memory in a step it registers to run at exit, on the main
+/// thread, while the engine thread is still using that memory to close the database (seen as
+/// a segmentation fault at the end of test programs whose tests had passed). This registers a
+/// step that runs before the library's (the last registered runs first; the library registers
+/// its own when the first database is opened, which has happened by then) and waits, for a
+/// few seconds at most, for the engines that are closing.
+#[cfg(not(target_arch = "wasm32"))]
+mod exit_guard {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// One engine thread: whether a handle to it is left, and whether it has closed its
+    /// database.
+    struct Engine {
+        handles: tokio::sync::mpsc::WeakUnboundedSender<super::Job>,
+        closing: Arc<AtomicBool>,
+        closed: Arc<AtomicBool>,
+    }
+
+    static ENGINES: Mutex<Vec<Engine>> = Mutex::new(Vec::new());
+
+    /// The engine's own marks: `closing` once it leaves its loop, `closed` once its database
+    /// is closed.
+    pub(super) struct Marks {
+        pub closing: Arc<AtomicBool>,
+        pub closed: Arc<AtomicBool>,
+    }
+
+    extern "C" {
+        fn atexit(step: extern "C" fn()) -> i32;
+    }
+
+    /// True while an engine is closing, or is about to because its last handle is gone.
+    fn any_closing() -> bool {
+        let Ok(engines) = ENGINES.lock() else { return false };
+        engines.iter().any(|e| {
+            !e.closed.load(Ordering::SeqCst) && (e.closing.load(Ordering::SeqCst) || e.handles.upgrade().is_none())
+        })
+    }
+
+    extern "C" fn wait_for_closing_engines() {
+        for _ in 0..500 {
+            if !any_closing() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Called on the engine thread once its database is open.
+    pub(super) fn register(handles: tokio::sync::mpsc::WeakUnboundedSender<super::Job>) -> Marks {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        // SAFETY: `atexit` is the C library's; the step is a plain function that reads a
+        // list behind a mutex and sleeps.
+        ONCE.call_once(|| unsafe {
+            atexit(wait_for_closing_engines);
+        });
+        let marks = Marks { closing: Arc::new(AtomicBool::new(false)), closed: Arc::new(AtomicBool::new(false)) };
+        if let Ok(mut engines) = ENGINES.lock() {
+            engines.retain(|e| !e.closed.load(Ordering::SeqCst));
+            engines.push(Engine { handles, closing: marks.closing.clone(), closed: marks.closed.clone() });
+        }
+        marks
+    }
+}
+
 impl Core {
-    /// Starts the engine thread. Fails if the database cannot be opened.
+    /// Starts the engine thread. Fails if the database cannot be opened. Without a secret
+    /// store: "remember the password on this device" cannot be turned on.
     pub fn start(config: CoreConfig) -> Result<Self> {
-        std::fs::create_dir_all(&config.data_dir)?;
+        Self::start_with_secrets(config, None)
+    }
+
+    /// The browser (wasm32): no threads. The engine runs on the worker's event loop, which is
+    /// as single-threaded as the native engine thread; the handle works the same way.
+    #[cfg(target_arch = "wasm32")]
+    pub fn start_with_secrets(config: CoreConfig, secrets: crate::secrets::Secrets) -> Result<Self> {
+        crate::platform::fs::create_dir_all(&config.data_dir)?;
+        let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
+        let (stopped_tx, stopped_rx) = oneshot::channel::<()>();
+        let inner = Rc::new(Inner::new(config, secrets)?);
+        if inner.session().is_ok() {
+            inner.clone().start_background();
+        }
+        crate::platform::rt::spawn_local(async move {
+            loop {
+                tokio::select! {
+                    job = rx.recv() => match job {
+                        Some(job) => {
+                            crate::platform::rt::spawn_local(job(inner.clone()));
+                        }
+                        None => break,
+                    },
+                    _ = inner.shutdown.notified() => break,
+                }
+            }
+            inner.stop_background();
+            drop(inner);
+            let _ = stopped_tx.send(());
+        });
+        Ok(Self { tx, stopped: Arc::new(std::sync::Mutex::new(Some(stopped_rx))) })
+    }
+
+    /// [`Core::start`] with the operating system's secret store (crate::secrets), used only
+    /// for the key saved by "remember the password on this device" (engine/local_lock.rs).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start_with_secrets(config: CoreConfig, secrets: crate::secrets::Secrets) -> Result<Self> {
+        crate::platform::fs::create_dir_all(&config.data_dir)?;
         let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
         let (stopped_tx, stopped_rx) = oneshot::channel::<()>();
+        let handles = tx.downgrade();
         std::thread::Builder::new()
             .name("chat-core".into())
             .spawn(move || {
@@ -126,15 +253,16 @@ impl Core {
                     }
                 };
                 let local = tokio::task::LocalSet::new();
-                local.block_on(&rt, async move {
-                    let inner = match Inner::new(config) {
+                let marks = local.block_on(&rt, async move {
+                    let inner = match Inner::new(config, secrets) {
                         Ok(i) => Rc::new(i),
                         Err(e) => {
                             let _ = ready_tx.send(Err(e));
-                            return;
+                            return None;
                         }
                     };
                     let _ = ready_tx.send(Ok(()));
+                    let marks = exit_guard::register(handles);
                     if inner.session().is_ok() {
                         inner.clone().start_background();
                     }
@@ -142,18 +270,23 @@ impl Core {
                         tokio::select! {
                             job = rx.recv() => match job {
                                 Some(job) => {
-                                    tokio::task::spawn_local(job(inner.clone()));
+                                    crate::platform::rt::spawn_local(job(inner.clone()));
                                 }
                                 None => break,
                             },
                             _ = inner.shutdown.notified() => break,
                         }
                     }
+                    marks.closing.store(true, std::sync::atomic::Ordering::SeqCst);
                     inner.stop_background();
+                    Some(marks)
                 });
                 // Dropping the LocalSet drops the remaining tasks and with them the last
                 // references to `Inner` (and its database connection), before the runtime.
                 drop(local);
+                if let Some(marks) = marks {
+                    marks.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 // Bounded wait for blocking work still running (e.g. a password derivation).
                 rt.shutdown_timeout(std::time::Duration::from_secs(5));
                 let _ = stopped_tx.send(());
@@ -232,6 +365,8 @@ pub struct Inner {
     pub default_server_url: String,
     pub platform: String,
     events: Arc<dyn EventSink>,
+    /// The operating system's secret store, if the host has one (crate::secrets).
+    secrets: crate::secrets::Secrets,
     pub db: Rc<RefCell<Db>>,
     session: RefCell<Option<Rc<Session>>>,
     pub identity_conflicts: Rc<RefCell<Vec<String>>>,
@@ -241,6 +376,8 @@ pub struct Inner {
     pub outbox_notify: Rc<Notify>,
     /// Wakes the expiry loop when a disappearing message is stored.
     pub expiry_notify: Rc<Notify>,
+    /// Wakes `scheduled_loop` when the scheduled messages change (engine/scheduled.rs).
+    pub scheduled_notify: Rc<Notify>,
     pub vault_notify: Rc<Notify>,
     /// The vault versions the device that links this one vouched for (engine/link.rs), kept
     /// until the login stores them.
@@ -257,7 +394,7 @@ pub struct Inner {
     pub net_wake: Rc<Notify>,
     /// Mobile app in the background (engine/net.rs): the socket closes at this deadline and opens
     /// again only for pushes (until the next deadline) or when the app comes back. None: foreground.
-    pub bg_deadline: Cell<Option<tokio::time::Instant>>,
+    pub bg_deadline: Cell<Option<crate::platform::rt::Instant>>,
     /// The user is at this device (engine/net.rs `set_presence_active`); when not, the time
     /// they went away (ms). The account shows online only while one of its devices is active.
     pub away_since: Cell<Option<i64>>,
@@ -269,24 +406,39 @@ pub struct Inner {
     background: RefCell<Vec<JoinHandle<()>>>,
     /// Serializes Signal-session-mutating send operations.
     pub send_lock: Rc<tokio::sync::Mutex<()>>,
+    /// Serializes the steps that read our key transparency head, ask the server about it and
+    /// store the next one (engine/keytrans.rs).
+    pub kt_lock: Rc<tokio::sync::Mutex<()>>,
     /// Set after a send to our own account succeeded with no other devices.
     pub no_other_devices: Cell<bool>,
     /// Device linking in progress on this device (either side).
     pub link: RefCell<Option<link::LinkSession>>,
     /// Recent call offers per caller: (call id, time), for the limit in calls.rs.
     pub call_offers: RefCell<HashMap<String, Vec<(String, i64)>>>,
+    /// Whether the recent calls' offers said video, by call id (calls.rs, for their entries).
+    pub call_video: RefCell<HashMap<String, bool>>,
+    /// The notification profile last announced as on (engine/notification_profiles.rs).
+    profile_last_active: RefCell<Option<String>>,
     /// Group calls in progress, by group id (group_calls.rs).
     pub group_calls: RefCell<HashMap<String, group_calls::GroupCall>>,
+    /// Recent in-call signals (reactions, mute requests, raised hands) per sender and kind,
+    /// for their burst limits (group_calls.rs `call_burst_ok`).
+    pub call_bursts: RefCell<HashMap<String, Vec<i64>>>,
     /// A password login of this device waiting for approval (security.rs).
     pub pending_login: RefCell<Option<security::PendingLogin>>,
     /// The virtual assistant's running and waiting answers (engine/assistant).
     pub(crate) assistant: assistant::Runtime,
+    /// A local backup or restore in progress (engine/backup.rs).
+    pub(crate) backup_rt: backup::Runtime,
+    /// Attachments asked of our other devices, and the uploads done for them
+    /// (engine/attachment_backfill.rs).
+    pub(crate) backfill: attachment_backfill::Runtime,
     /// Ends the engine loop ([`Core::shutdown`]).
     shutdown: Notify,
 }
 
 impl Inner {
-    fn new(config: CoreConfig) -> Result<Self> {
+    fn new(config: CoreConfig, secrets: crate::secrets::Secrets) -> Result<Self> {
         let db_path = config.data_dir.join("chat.db");
         local_lock::finish_interrupted_lock(&config.data_dir, &config.db_key);
         let locked = local_lock::is_locked_on_disk(&config.data_dir);
@@ -295,13 +447,13 @@ impl Inner {
         // (it was keyed by the OS keystore, which is no longer used) is discarded.
         let db = if locked {
             Db::open_in_memory()?
-        } else if db_path.exists() {
+        } else if crate::platform::fs::exists(&db_path) {
             match Db::open(&db_path, &config.db_key) {
                 Ok(db) => db,
                 Err(e) => {
                     log::warn!("discarding an unprotected local database that cannot be opened: {e}");
                     for f in ["chat.db", "chat.db-wal", "chat.db-shm", "db.key"] {
-                        let _ = std::fs::remove_file(config.data_dir.join(f));
+                        let _ = crate::platform::fs::remove_file(config.data_dir.join(f));
                     }
                     Db::open_in_memory()?
                 }
@@ -309,7 +461,7 @@ impl Inner {
         } else {
             Db::open_in_memory()?
         };
-        std::fs::create_dir_all(config.data_dir.join("media"))?;
+        crate::platform::fs::create_dir_all(config.data_dir.join("media"))?;
         let inner = Self {
             data_dir: config.data_dir,
             device_key: config.db_key,
@@ -318,6 +470,7 @@ impl Inner {
             default_server_url: config.default_server_url,
             platform: config.platform,
             events: config.events,
+            secrets,
             db: Rc::new(RefCell::new(db)),
             session: RefCell::new(None),
             identity_conflicts: Rc::new(RefCell::new(Vec::new())),
@@ -325,6 +478,7 @@ impl Inner {
             conn_state: Cell::new(ConnState::Offline),
             outbox_notify: Rc::new(Notify::new()),
             expiry_notify: Rc::new(Notify::new()),
+            scheduled_notify: Rc::new(Notify::new()),
             vault_notify: Rc::new(Notify::new()),
             link_floor: RefCell::new(None),
             vault_healed: RefCell::new(HashMap::new()),
@@ -338,12 +492,18 @@ impl Inner {
             group_devices: RefCell::new(HashMap::new()),
             background: RefCell::new(Vec::new()),
             send_lock: Rc::new(tokio::sync::Mutex::new(())),
+            kt_lock: Rc::new(tokio::sync::Mutex::new(())),
             no_other_devices: Cell::new(false),
             link: RefCell::new(None),
             call_offers: RefCell::new(HashMap::new()),
+            call_video: RefCell::new(HashMap::new()),
+            profile_last_active: RefCell::new(None),
             group_calls: RefCell::new(HashMap::new()),
+            call_bursts: RefCell::new(HashMap::new()),
             pending_login: RefCell::new(None),
             assistant: assistant::Runtime::default(),
+            backup_rt: backup::Runtime::default(),
+            backfill: attachment_backfill::Runtime::default(),
             shutdown: Notify::new(),
         };
         if !locked {
@@ -437,21 +597,24 @@ impl Inner {
     pub fn start_background(self: Rc<Self>) {
         self.stop_background();
         let mut tasks = Vec::new();
-        tasks.push(tokio::task::spawn_local(self.clone().connection_loop()));
-        tasks.push(tokio::task::spawn_local(self.clone().outbox_loop()));
-        tasks.push(tokio::task::spawn_local(self.clone().expiry_loop()));
-        tasks.push(tokio::task::spawn_local(self.clone().maintenance_loop()));
-        tasks.push(tokio::task::spawn_local(self.clone().vault_loop()));
-        tasks.push(tokio::task::spawn_local(self.clone().media_loop()));
-        tasks.push(tokio::task::spawn_local(self.clone().kt_loop()));
-        tasks.push(tokio::task::spawn_local(self.clone().view_once_loop()));
+        tasks.push(crate::platform::rt::spawn_local(self.clone().connection_loop()));
+        tasks.push(crate::platform::rt::spawn_local(self.clone().outbox_loop()));
+        tasks.push(crate::platform::rt::spawn_local(self.clone().expiry_loop()));
+        tasks.push(crate::platform::rt::spawn_local(self.clone().scheduled_loop()));
+        tasks.push(crate::platform::rt::spawn_local(self.clone().maintenance_loop()));
+        tasks.push(crate::platform::rt::spawn_local(self.clone().vault_loop()));
+        tasks.push(crate::platform::rt::spawn_local(self.clone().media_loop()));
+        tasks.push(crate::platform::rt::spawn_local(self.clone().kt_loop()));
+        tasks.push(crate::platform::rt::spawn_local(self.clone().view_once_loop()));
         self.resume_profile_key_rotation();
-        tasks.push(tokio::task::spawn_local(self.clone().group_call_loop()));
-        tasks.push(tokio::task::spawn_local(self.clone().conference_loop()));
-        tasks.push(tokio::task::spawn_local(self.clone().revocation_setup()));
-        tasks.push(tokio::task::spawn_local(self.clone().assistant_loop()));
+        tasks.push(crate::platform::rt::spawn_local(self.clone().group_call_loop()));
+        tasks.push(crate::platform::rt::spawn_local(self.clone().notification_profile_loop()));
+        tasks.push(crate::platform::rt::spawn_local(self.clone().conference_loop()));
+        tasks.push(crate::platform::rt::spawn_local(self.clone().revocation_setup()));
+        tasks.push(crate::platform::rt::spawn_local(self.clone().assistant_loop()));
+        tasks.push(crate::platform::rt::spawn_local(self.clone().local_backup_loop()));
         let me = self.clone();
-        tasks.push(tokio::task::spawn_local(async move {
+        tasks.push(crate::platform::rt::spawn_local(async move {
             if let Err(e) = me.zk_setup().await {
                 log::warn!("zkgroup setup: {e}");
             }
@@ -478,7 +641,7 @@ impl Inner {
                 Ok(()) => return,
                 Err(e) => log::warn!("remote wipe setup: {e}"),
             }
-            tokio::time::sleep(wait).await;
+            crate::platform::rt::sleep(wait).await;
             wait = (wait * 2).min(std::time::Duration::from_secs(3600));
         }
     }
@@ -504,12 +667,13 @@ impl Inner {
             *db = Db::open_in_memory()?;
         }
         for f in ["chat.db", "chat.db-wal", "chat.db-shm"] {
-            let _ = std::fs::remove_file(self.data_dir.join(f));
+            let _ = crate::platform::fs::remove_file(self.data_dir.join(f));
         }
-        let _ = std::fs::remove_dir_all(self.media_dir());
-        let _ = std::fs::remove_dir_all(self.data_dir.join("media-temp"));
+        let _ = crate::platform::fs::remove_dir_all(self.media_dir());
+        let _ = crate::platform::fs::remove_dir_all(self.data_dir.join("media-temp"));
         crate::revocation::forget(&self.data_dir);
-        std::fs::create_dir_all(self.media_dir())?;
+        let _ = crate::platform::fs::remove_file(self.data_dir.join(backup::PURGE_FILE));
+        crate::platform::fs::create_dir_all(self.media_dir())?;
         self.remove_lock_files();
         // Back to memory until the next login locks the data with the password.
         *self.db.borrow_mut() = Db::open_in_memory()?;

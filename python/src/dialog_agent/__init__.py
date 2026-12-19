@@ -6,16 +6,18 @@ over its standard input and output (one JSON object per line).
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import queue
 import subprocess
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Optional, Sequence, Union
 
-__all__ = ["Agent", "AgentError", "Outcome"]
-__version__ = "0.1.0"
+__all__ = ["Agent", "AgentError", "Call", "Outcome"]
+__version__ = "0.3.0"
 
 
 class AgentError(Exception):
@@ -86,6 +88,84 @@ def _options(options: Optional[Sequence[Option]]) -> list[dict[str, str]]:
     return out
 
 
+class Call:
+    """A voice call in progress: from ``Agent.answer_call`` or ``Agent.place_call``.
+
+    Sound is raw 16-bit little-endian mono samples at ``sample_rate``, as ``bytes``:
+    ``read`` gives about 20 ms of the other side's voice at a time, ``write`` queues sound of
+    any length, which is played to them in real time."""
+
+    def __init__(self, agent: "Agent", call_id: str):
+        self._agent = agent
+        self.call_id = call_id
+        #: Set by ``answer_call`` / ``place_call``.
+        self.sample_rate = 16000
+        self._audio: "queue.Queue[Optional[bytes]]" = queue.Queue()
+        self._connected = threading.Event()
+        self._over = threading.Event()
+        #: Why the call ended (``call_ended`` has the reasons); None while it goes on.
+        self.ended: Optional[str] = None
+
+    @property
+    def connected(self) -> bool:
+        """The two devices are connected: sound flows."""
+        return self._connected.is_set() and not self._over.is_set()
+
+    def wait_connected(self, timeout: Optional[float] = None) -> bool:
+        """Waits until sound flows: True. False: the call ended before that (see ``ended``),
+        or ``timeout`` seconds passed. A placed call connects after the person answers."""
+        end = None if timeout is None else time.monotonic() + timeout
+        while not self._connected.is_set() and not self._over.is_set():
+            left = None if end is None else end - time.monotonic()
+            if left is not None and left <= 0:
+                return False
+            self._over.wait(0.05 if left is None else min(0.05, left))
+        return self.connected
+
+    def read(self, timeout: Optional[float] = None) -> Optional[bytes]:
+        """The next piece of the other side's voice. None: the call is over, or nothing came
+        for ``timeout`` seconds (tell the two apart with ``ended``)."""
+        try:
+            frame = self._audio.get(timeout=timeout)
+        except queue.Empty:
+            return None
+        if frame is None:
+            self._audio.put(None)
+        return frame
+
+    def write(self, pcm: bytes) -> int:
+        """Queues sound to be played to the other side after what is already queued; returns
+        how many milliseconds are queued now. Sound written before the call connects waits
+        for the connection."""
+        return self._do("call_audio", {"pcm": base64.b64encode(pcm).decode("ascii")})
+
+    def clear(self) -> None:
+        """Drops the queued sound that was not played yet (the person started to speak)."""
+        self._do("call_clear")
+
+    def queued_ms(self) -> int:
+        """How much queued sound is still to be played, in milliseconds."""
+        return self._do("call_queued")
+
+    def hang_up(self) -> None:
+        """Ends the call. Nothing happens if it is over already."""
+        try:
+            self._do("call_hang_up")
+        except AgentError as e:
+            if e.code != "not_found":
+                raise
+
+    def _do(self, method: str, params: Optional[dict[str, Any]] = None) -> int:
+        result = self._agent.call(method, {"call_id": self.call_id, **(params or {})})
+        return int((result or {}).get("queued_ms", 0))
+
+    def _end(self, reason: str) -> None:
+        if self.ended is None:
+            self.ended = reason
+        self._over.set()
+        self._audio.put(None)
+
+
 class Agent:
     """A signed-in agent. Thread-safe: calls may come from several threads."""
 
@@ -117,6 +197,7 @@ class Agent:
         self._waiting: dict[int, "queue.Queue[dict[str, Any]]"] = {}
         self._events: "queue.Queue[Optional[dict[str, Any]]]" = queue.Queue()
         self._closed = False
+        self._calls: dict[str, Call] = {}
         self.account: dict[str, Any] = {}
         #: The account ids that may command the agent (empty: anyone).
         self.allowed: list[str] = []
@@ -150,6 +231,18 @@ class Agent:
                 ready.put(v)
                 continue
             if "event" in v:
+                kind = v["event"]
+                # The sound of a call goes to its Call, not to the events: fifty a second.
+                if kind == "call_audio":
+                    self._call_for(v["call_id"])._audio.put(base64.b64decode(v.get("pcm", "")))
+                    continue
+                if kind == "call_connected":
+                    self._call_for(v["call_id"])._connected.set()
+                elif kind == "call_ended":
+                    with self._lock:
+                        over = self._calls.pop(v["call_id"], None)
+                    if over is not None:
+                        over._end(v.get("reason", ""))
                 self._events.put(v)
             else:
                 with self._lock:
@@ -162,8 +255,11 @@ class Agent:
         with self._lock:
             self._closed = True
             waiting, self._waiting = self._waiting, {}
+            calls, self._calls = self._calls, {}
         for waiter in waiting.values():
             waiter.put({"error": {"code": "network", "message": "dialog-agent stopped"}})
+        for over in calls.values():
+            over._end("failed")
         self._events.put(None)
 
     def call(self, method: str, params: Optional[dict[str, Any]] = None) -> Any:
@@ -291,6 +387,38 @@ class Agent:
         """Withdraws a request that is still open."""
         return Outcome._of(self.call("cancel", {"request_id": request_id}))
 
+    def _call_for(self, call_id: str) -> Call:
+        with self._lock:
+            return self._calls.setdefault(call_id, Call(self, call_id))
+
+    def _started(self, method: str, params: dict[str, Any], known: Optional[str]) -> Call:
+        try:
+            result = self.call(method, params)
+        except AgentError:
+            if known is not None:
+                with self._lock:
+                    self._calls.pop(known, None)
+            raise
+        call = self._call_for(result["call_id"])
+        call.sample_rate = result["sample_rate"]
+        return call
+
+    def answer_call(self, call_id: str, sample_rate: int = 16000) -> Call:
+        """Answers a ringing call (a ``{"event": "call"}`` of ``events``) with voice.
+        ``sample_rate``: 8000, 12000, 16000, 24000 or 48000 samples per second, for what the
+        ``Call`` reads and writes. The call connects a moment later (``Call.wait_connected``)."""
+        self._call_for(call_id)
+        return self._started("call_answer", {"call_id": call_id, "sample_rate": sample_rate}, call_id)
+
+    def decline_call(self, call_id: str) -> None:
+        """Refuses a ringing call."""
+        self.call("call_decline", {"call_id": call_id})
+
+    def place_call(self, to: str, sample_rate: int = 16000) -> Call:
+        """Calls ``to`` (as in ``send``) with voice. It rings there for up to a minute:
+        ``Call.wait_connected`` says whether the person answered, ``Call.ended`` why not."""
+        return self._started("call", {"to": to, "sample_rate": sample_rate}, None)
+
     def events(self, timeout: Optional[float] = None) -> Iterator[dict[str, Any]]:
         """Messages people write and answers to requests, as they come. Ends when the agent
         is closed, or when nothing came for ``timeout`` seconds.
@@ -299,7 +427,14 @@ class Agent:
         ``session_title`` (None while untitled) and ``session_new`` (the first message of that
         session the agent sees: start from scratch) and ``attachments`` (``download`` them).
         ``{"event": "stop", "conversation_id", "from", "session_id"}``: the person pressed
-        Stop."""
+        Stop.
+
+        Voice calls: ``{"event": "call", "call_id", "conversation_id", "from", "video"}``
+        rings (``answer_call`` or ``decline_call``; left alone it becomes a missed call after
+        a minute), ``{"event": "call_connected", "call_id"}``, and ``{"event": "call_ended",
+        "call_id", "reason"}`` with ``reason`` one of "hangup" (the agent ended it),
+        "remote_hangup", "failed", "missed", "cancelled", "declined", "answered_elsewhere",
+        "no_answer", "busy", "unavailable", "need_permission"."""
         while True:
             try:
                 e = self._events.get(timeout=timeout)

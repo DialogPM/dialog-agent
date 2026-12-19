@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Dialog for AI agents: a program signs in to its own Dialog account, talks to people end-to-end encrypted and asks them structured questions (approve / deny, choices, free text)"
+publish = false
 
 [dependencies]
 chat-core = { path = "../chat-core" }
@@ -12,6 +13,26 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 log = "0.4"
 env_logger = "0.11"
+# Calls (the `calls` feature): sans-IO WebRTC, the same library as server-sfu, and the Opus
+# codec (libopus; built with cmake when the system has none).
+str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"], optional = true }
+opus = { version = "0.4", optional = true }
+base64 = "0.22"
+rand = "0.9"
+
+[features]
+default = ["calls"]
+# Answering voice calls (src/call.rs, src/media.rs).
+calls = ["dep:str0m", "dep:opus"]
 
 [dev-dependencies]
 tempfile = "3"
+base64 = "0.22"
+
+[[example]]
+name = "call_probe"
+required-features = ["calls"]
+
+[[example]]
+name = "call_echo"
+required-features = ["calls"]

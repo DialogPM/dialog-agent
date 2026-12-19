@@ -70,6 +70,26 @@ pub struct RecoverReq {
     seed_passphrase: Option<String>,
 }
 #[derive(Deserialize)]
+pub struct PasskeyAddReq {
+    password: String,
+    attestation_object: String,
+    credential_id: String,
+    prf_output: String,
+    platform: String,
+}
+#[derive(Deserialize)]
+pub struct PasskeyIdReq {
+    id: String,
+}
+#[derive(Deserialize)]
+pub struct PasskeyRecoverReq {
+    server_url: String,
+    challenge: String,
+    assertion: crate::engine::passkey::PasskeyAssertion,
+    new_password: String,
+    device_name: String,
+}
+#[derive(Deserialize)]
 pub struct ChangePasswordReq {
     old_password: String,
     new_password: String,
@@ -101,6 +121,31 @@ pub struct EnabledReq {
 #[derive(Deserialize)]
 pub struct DaysReq {
     days: i64,
+}
+#[derive(Deserialize)]
+pub struct ChatFoldersReq {
+    /// The whole list, in its order (engine/chat_folders.rs).
+    folders: Vec<crate::engine::chat_folders::ChatFolder>,
+}
+#[derive(Deserialize)]
+pub struct NotificationProfilesReq {
+    /// The whole list, in its order (engine/notification_profiles.rs).
+    profiles: Vec<crate::engine::notification_profiles::NotificationProfile>,
+}
+#[derive(Deserialize)]
+pub struct NotificationProfileActiveReq {
+    /// The profile to turn on; null = every profile off.
+    #[serde(default)]
+    profile_id: Option<String>,
+    /// End (ms); past year 33658 = until turned off; -1 = until the end of its schedule. A
+    /// float is accepted too (as `DndReq`).
+    #[serde(default)]
+    until: f64,
+}
+#[derive(Deserialize)]
+pub struct ReadIncognitoReq {
+    conversation_id: String,
+    on: bool,
 }
 #[derive(Deserialize)]
 pub struct DefaultDisappearingReq {
@@ -211,6 +256,30 @@ pub struct LinkReq {
     link: String,
 }
 #[derive(Deserialize)]
+pub struct SetPublicReq {
+    conversation_id: String,
+    /// The public name; null makes the group private again.
+    #[serde(default)]
+    name: Option<String>,
+}
+#[derive(Deserialize)]
+pub struct PublicNameReq {
+    name: String,
+}
+/// A contact link, and how the interface obtained it (engine/trust.rs): only a code read
+/// with the camera can make the contact verified.
+#[derive(Deserialize)]
+pub struct ContactLinkReq {
+    link: String,
+    #[serde(default)]
+    source: crate::engine::trust::LinkSource,
+}
+#[derive(Deserialize)]
+pub struct SharedContactReq {
+    message_id: String,
+    account_id: String,
+}
+#[derive(Deserialize)]
 pub struct AccountIdsReq {
     account_ids: Vec<String>,
 }
@@ -218,7 +287,7 @@ pub struct AccountIdsReq {
 pub struct ConvReq {
     conversation_id: String,
 }
-/// Destructive conversation actions: the account password confirms them.
+/// Clearing a group for every member: the account password confirms it.
 #[derive(Deserialize)]
 pub struct ConvPasswordReq {
     conversation_id: String,
@@ -249,6 +318,26 @@ pub struct StarReq {
 pub struct DraftReq {
     conversation_id: String,
     draft: Option<String>,
+}
+/// `schedule_message`: a message as for `send_message`, and when it goes (ms).
+#[derive(Deserialize)]
+pub struct ScheduleReq {
+    #[serde(flatten)]
+    message: SendMessageRequest,
+    send_at: i64,
+}
+#[derive(Deserialize)]
+pub struct ScheduledIdReq {
+    id: String,
+}
+/// `update_scheduled_message`: what is absent stays.
+#[derive(Deserialize)]
+pub struct ScheduledUpdateReq {
+    id: String,
+    #[serde(default)]
+    send_at: Option<i64>,
+    #[serde(default)]
+    text: Option<String>,
 }
 #[derive(Deserialize)]
 pub struct GetMessagesReq {
@@ -316,6 +405,38 @@ pub struct PromptAnswerReq {
     text: Option<String>,
 }
 #[derive(Deserialize)]
+pub struct LiveUpdateReq {
+    message_id: String,
+    lat: f64,
+    lng: f64,
+    #[serde(default)]
+    accuracy: Option<f64>,
+}
+#[derive(Deserialize)]
+pub struct LiveStopReq {
+    message_id: String,
+    #[serde(default)]
+    keep_last: bool,
+}
+#[derive(Deserialize)]
+pub struct TileReq {
+    z: u8,
+    x: u32,
+    y: u32,
+}
+#[derive(Deserialize)]
+pub struct PollVoteReq {
+    message_id: String,
+    #[serde(default)]
+    options: Vec<String>,
+}
+#[derive(Deserialize)]
+pub struct CloneGroupReq {
+    conversation_id: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+#[derive(Deserialize)]
 pub struct ReactReq {
     message_id: String,
     emoji: Option<String>,
@@ -375,6 +496,22 @@ pub struct MembersReq {
 pub struct MemberReq {
     conversation_id: String,
     account_id: String,
+    /// Removal only: also delete everything the member sent to the group, for everyone.
+    #[serde(default)]
+    delete_messages: bool,
+}
+#[derive(Deserialize)]
+pub struct MemberLabelReq {
+    conversation_id: String,
+    account_id: String,
+    /// Null or empty removes the label.
+    #[serde(default)]
+    label: Option<String>,
+}
+#[derive(Deserialize)]
+pub struct LabelsRuleReq {
+    conversation_id: String,
+    admins_only: bool,
 }
 #[derive(Deserialize)]
 pub struct AdminReq {
@@ -446,6 +583,12 @@ pub struct AssistantIdReq {
     id: String,
 }
 
+/// `{ policy }` of `set_hidden_close` (engine/sensitive.rs).
+#[derive(Deserialize)]
+pub struct PolicyReq {
+    policy: String,
+}
+
 macro_rules! rpc_table {
     ($( $name:ident ( $($req:ident : $ty:ty)? ) -> $ret:ty => |$i:ident| $body:expr ; )*) => {
         /// Names of all commands.
@@ -482,6 +625,13 @@ rpc_table! {
     totp_enable(req: TotpCodeReq) -> () => |i| i.totp_enable(&req.code).await;
     totp_disable(req: TotpCodeReq) -> () => |i| i.totp_disable(&req.code).await;
     recover(req: RecoverReq) -> AccountInfo => |i| i.recover_with_passphrase(&req.server_url, &req.number, &req.mnemonic, req.seed_passphrase.as_deref().unwrap_or_default(), &req.new_password, &req.device_name).await;
+    // Recovery with a passkey (engine/passkey.rs).
+    passkey_list() -> crate::engine::passkey::Passkeys => |i| i.passkey_list().await;
+    passkey_create_options() -> crate::engine::passkey::PasskeyCreation => |i| i.passkey_create_options().await;
+    passkey_add(req: PasskeyAddReq) -> crate::engine::passkey::Passkey => |i| i.passkey_add(&req.password, &req.attestation_object, &req.credential_id, &req.prf_output, &req.platform).await;
+    passkey_remove(req: PasskeyIdReq) -> () => |i| i.passkey_remove(&req.id).await;
+    passkey_recover_begin(req: UrlReq) -> crate::engine::passkey::PasskeyChallenge => |i| i.passkey_recover_begin(&req.url).await;
+    passkey_recover(req: PasskeyRecoverReq) -> AccountInfo => |i| i.passkey_recover(&req.server_url, &req.challenge, req.assertion, &req.new_password, &req.device_name).await;
     logout() -> () => |i| i.logout().await;
     get_connection_state() -> ConnState => |i| Ok(i.conn_state.get());
     confirm_mnemonic_saved() -> () => |i| i.confirm_mnemonic_saved();
@@ -512,12 +662,28 @@ rpc_table! {
     // Call privacy (engine/call_settings.rs).
     get_call_settings() -> crate::engine::CallSettings => |i| Ok(i.get_call_settings());
     set_call_settings(req: crate::engine::CallSettingsPatch) -> crate::engine::CallSettings => |i| i.set_call_settings(req).await;
+    // Media quality and auto-download rules (engine/media_settings.rs).
+    get_media_settings() -> crate::engine::media_settings::MediaSettings => |i| Ok(i.get_media_settings());
+    set_media_settings(req: crate::engine::media_settings::MediaSettingsPatch) -> crate::engine::media_settings::MediaSettings => |i| i.set_media_settings(req).await;
+    set_network_metered(req: crate::engine::media_settings::MeteredReq) -> crate::engine::media_settings::MediaSettings => |i| i.set_network_metered(req.metered);
     // Media retention period and the media check (engine/retention.rs).
     get_media_retention() -> crate::engine::retention::MediaRetention => |i| Ok(i.get_media_retention());
     set_media_retention(req: DaysReq) -> crate::engine::retention::MediaRetention => |i| i.set_media_retention(req.days).await;
     // Timer of the conversations we start (engine/default_timer.rs).
     get_default_disappearing() -> crate::engine::DefaultDisappearing => |i| Ok(i.get_default_disappearing());
+    // When an open hidden account closes by itself (engine/sensitive.rs).
+    get_hidden_close() -> crate::engine::sensitive::HiddenClose => |i| Ok(i.get_hidden_close());
+    set_hidden_close(req: PolicyReq) -> crate::engine::sensitive::HiddenClose => |i| i.set_hidden_close(&req.policy);
     set_default_disappearing(req: DefaultDisappearingReq) -> crate::engine::DefaultDisappearing => |i| i.set_default_disappearing(req.seconds).await;
+    // Chat folders (engine/chat_folders.rs).
+    get_chat_folders() -> crate::engine::chat_folders::ChatFolders => |i| Ok(i.get_chat_folders());
+    set_chat_folders(req: ChatFoldersReq) -> crate::engine::chat_folders::ChatFolders => |i| i.set_chat_folders(req.folders).await;
+    // Notification profiles (engine/notification_profiles.rs).
+    get_notification_profiles() -> crate::engine::notification_profiles::NotificationProfiles => |i| Ok(i.get_notification_profiles());
+    set_notification_profiles(req: NotificationProfilesReq) -> crate::engine::notification_profiles::NotificationProfiles => |i| i.set_notification_profiles(req.profiles).await;
+    set_notification_profile_active(req: NotificationProfileActiveReq) -> crate::engine::notification_profiles::NotificationProfiles => |i| i.set_notification_profile_active(req.profile_id, req.until as i64).await;
+    // Reading a chat without read receipts (engine/chat_alerts.rs).
+    set_read_incognito(req: ReadIncognitoReq) -> () => |i| i.set_read_incognito(&req.conversation_id, req.on);
     run_media_check() -> crate::engine::retention::MediaCheck => |i| i.run_media_check().await;
     reminder_shown_at(req: ReminderReq) -> Option<i64> => |i| i.reminder_shown_at(&req.name);
     mark_reminder_shown(req: ReminderReq) -> () => |i| i.mark_reminder_shown(&req.name);
@@ -551,7 +717,8 @@ rpc_table! {
     bot_send_test(req: BotTestReq) -> () => |i| i.bot_send_test(&req.bot_id, &req.chat_id, &req.text).await;
     import_contacts(req: PathReq) -> ContactImportResult => |i| i.import_contacts(&req.path).await;
     get_my_contact_link() -> String => |i| i.my_contact_link();
-    add_contact_from_link(req: LinkReq) -> Contact => |i| i.add_contact_from_link(&req.link).await;
+    add_contact_from_link(req: ContactLinkReq) -> Contact => |i| i.add_contact_from_link(&req.link, req.source).await;
+    add_shared_contact(req: SharedContactReq) -> Contact => |i| i.add_shared_contact(&req.message_id, &req.account_id).await;
     get_username_link() -> Option<UsernameLink> => |i| i.get_username_link().await;
     reset_username_link() -> Option<UsernameLink> => |i| i.reset_username_link().await;
     resolve_username_link(req: LinkReq) -> FoundAccount => |i| i.resolve_username_link(&req.link).await;
@@ -566,19 +733,20 @@ rpc_table! {
     list_conversations() -> Vec<Conversation> => |i| i.list_conversations();
     get_conversation(req: ConvReq) -> Conversation => |i| i.get_conversation(&req.conversation_id);
     open_direct_conversation(req: AccountIdReq) -> Conversation => |i| i.open_direct_conversation(&req.account_id).await;
+    open_note_to_self() -> Conversation => |i| i.open_note_to_self().await;
     accept_conversation(req: ConvReq) -> Conversation => |i| i.accept_conversation(&req.conversation_id).await;
     set_conversation_settings(req: ConversationSettingsPatch) -> Conversation => |i| i.set_conversation_settings(req).await;
     set_draft(req: DraftReq) -> () => |i| i.set_draft(&req.conversation_id, req.draft);
-    delete_conversation(req: ConvReq) -> () => |i| i.delete_conversation(&req.conversation_id);
-    clear_conversation(req: ConvReq) -> () => |i| i.clear_conversation(&req.conversation_id);
+    // "For me": here and on our own other devices (engine/wipe.rs).
+    delete_conversation(req: ConvReq) -> () => |i| i.clear_conversation_for_me(&req.conversation_id, true);
+    clear_conversation(req: ConvReq) -> () => |i| i.clear_conversation_for_me(&req.conversation_id, false);
     clear_group_for_everyone(req: ConvPasswordReq) -> () => |i| {
         i.require_password(&req.password).await?;
         i.clear_group_for_everyone(&req.conversation_id)
     };
-    delete_conversation_for_everyone(req: ConvPasswordReq) -> () => |i| {
-        i.require_password(&req.password).await?;
-        i.delete_conversation_for_everyone(&req.conversation_id)
-    };
+    // No password: the app's own "delete for both?" question confirms it (asking for the
+    // password at every deleted chat was too much). An older app that still sends one is fine.
+    delete_conversation_for_everyone(req: ConvReq) -> () => |i| i.delete_conversation_for_everyone(&req.conversation_id);
     wipe_all_conversations(req: PasswordReq) -> () => |i| {
         i.require_password(&req.password).await?;
         i.wipe_all_conversations()
@@ -596,15 +764,35 @@ rpc_table! {
     session_delete(req: SessionIdReq) -> Conversation => |i| i.session_delete(&req.session_id);
     session_propose_title(req: SessionProposeTitleReq) -> () => |i| i.session_propose_title(&req.conversation_id, &req.session_id, &req.title);
     send_message(req: SendMessageRequest) -> Message => |i| i.send_message(req).await;
+    // Scheduled messages, kept and sent from this device (engine/scheduled.rs).
+    schedule_message(req: ScheduleReq) -> ScheduledMessage => |i| i.schedule_message(req.message, req.send_at).await;
+    list_scheduled_messages(req: ConvReq) -> Vec<ScheduledMessage> => |i| i.list_scheduled_messages(&req.conversation_id);
+    update_scheduled_message(req: ScheduledUpdateReq) -> ScheduledMessage => |i| i.update_scheduled_message(&req.id, req.send_at, req.text);
+    send_scheduled_now(req: ScheduledIdReq) -> Message => |i| i.send_scheduled_now(&req.id).await;
+    delete_scheduled_message(req: ScheduledIdReq) -> () => |i| i.delete_scheduled_message(&req.id);
     // Structured requests (engine/prompts.rs).
     prompt_send(req: PromptSendRequest) -> Message => |i| i.prompt_send(req).await;
     prompt_answer(req: PromptAnswerReq) -> Message => |i| i.prompt_answer(&req.message_id, &req.options, req.text.as_deref());
     prompt_cancel(req: MessageIdReq) -> Message => |i| i.prompt_cancel(&req.message_id);
+    // Polls (engine/polls.rs).
+    poll_send(req: PollSendRequest) -> Message => |i| i.poll_send(req).await;
+    poll_vote(req: PollVoteReq) -> Message => |i| i.poll_vote(&req.message_id, &req.options);
+    poll_close(req: MessageIdReq) -> Message => |i| i.poll_close(&req.message_id);
+    // Live locations (engine/live_location.rs).
+    live_location_start(req: crate::model::LiveLocationStartRequest) -> Message => |i| i.live_location_start(req);
+    live_location_update(req: LiveUpdateReq) -> bool => |i| i.live_location_update(&req.message_id, req.lat, req.lng, req.accuracy);
+    live_location_stop(req: LiveStopReq) -> Message => |i| i.live_location_stop(&req.message_id, req.keep_last);
+    live_locations_active() -> Vec<crate::model::ActiveLiveLocation> => |i| i.live_locations_active();
+    // Map tiles through the server (engine/maps.rs); the tile as base64 PNG.
+    map_info() -> crate::engine::maps::MapInfo => |i| i.map_info().await;
+    map_tile(req: TileReq) -> String => |i| Ok(crate::crypto::b64(&i.map_tile(req.z, req.x, req.y).await?));
     edit_message(req: EditReq) -> Message => |i| i.edit_message(&req.message_id, &req.text, &req.mentions);
     delete_message(req: DeleteMsgReq) -> () => |i| i.delete_message(&req.message_id, req.for_everyone);
     react(req: ReactReq) -> Message => |i| i.react(&req.message_id, req.emoji);
     pin_message(req: PinReq) -> Message => |i| i.pin_message(&req.message_id, req.seconds);
     set_group_invite(req: SetInviteRequest) -> GroupInfo => |i| i.set_group_invite(req).await;
+    set_group_public(req: SetPublicReq) -> GroupInfo => |i| i.set_group_public(&req.conversation_id, req.name).await;
+    find_public_group(req: PublicNameReq) -> Option<crate::engine::invites::PublicGroup> => |i| i.find_public_group(&req.name).await;
     preview_group_invite(req: LinkReq) -> InvitePreview => |i| i.preview_group_invite(&req.link).await;
     join_group_by_link(req: LinkReq) -> JoinResult => |i| i.join_group_by_link(&req.link).await;
     cancel_join_request(req: GroupIdReq) -> () => |i| i.cancel_join_request(&req.group_id).await;
@@ -624,7 +812,21 @@ rpc_table! {
     agent_set_commands(req: AgentCommandsReq) -> () => |i| i.agent_set_commands(&req.conversation_id, req.commands);
     call_signal(req: crate::engine::CallSignalRequest) -> () => |i| i.call_signal(req).await;
     record_call(req: crate::engine::RecordCallRequest) -> () => |i| i.record_call(req);
+    // The call log of the Calls tab (engine/call_log.rs).
+    call_log(req: crate::engine::CallLogRequest) -> Vec<crate::engine::CallLogEntry> => |i| i.call_log(req);
+    call_log_unseen() -> crate::engine::CallLogState => |i| i.call_log_unseen();
+    call_log_mark_seen() -> crate::engine::CallLogState => |i| i.call_log_mark_seen();
+    call_log_delete(req: crate::engine::CallLogDeleteRequest) -> () => |i| i.call_log_delete(req);
+    call_log_clear() -> () => |i| i.call_log_clear();
     get_ice_servers() -> Value => |i| i.get_ice_servers().await;
+    // Direct file transfers (engine/file_transfers.rs).
+    file_transfer_offer(req: crate::engine::file_transfers::TransferOfferRequest) -> crate::engine::file_transfers::TransferOffered => |i| i.file_transfer_offer(req).await;
+    file_transfer_signal(req: crate::engine::file_transfers::TransferSignalRequest) -> () => |i| i.file_transfer_signal(req).await;
+    file_transfer_status(req: crate::engine::file_transfers::TransferStatusRequest) -> () => |i| i.file_transfer_status(req);
+    file_transfer_key(req: crate::engine::file_transfers::TransferIdRequest) -> crate::engine::file_transfers::TransferKey => |i| i.file_transfer_key(req);
+    file_transfer_local_set(req: crate::engine::file_transfers::TransferLocalRequest) -> () => |i| i.file_transfer_local_set(req);
+    file_transfers_resumable() -> Vec<crate::engine::file_transfers::ResumableTransfer> => |i| i.file_transfers_resumable();
+    call_feedback(req: crate::engine::CallFeedbackRequest) -> () => |i| i.send_call_feedback(req).await;
     // Group calls (engine/group_calls.rs).
     group_call_start(req: crate::engine::GroupCallStartRequest) -> crate::engine::GroupCallInfo => |i| i.group_call_start(req).await;
     group_call_join(req: crate::engine::GroupCallJoinRequest) -> crate::engine::GroupCallInfo => |i| i.group_call_join(req).await;
@@ -632,13 +834,27 @@ rpc_table! {
     group_call_decline(req: ConvReq) -> () => |i| i.group_call_decline(&req.conversation_id);
     group_call_heartbeat(req: ConvReq) -> () => |i| i.group_call_heartbeat(&req.conversation_id);
     group_call_state(req: ConvReq) -> Option<crate::engine::GroupCallInfo> => |i| i.group_call_state(&req.conversation_id);
+    group_calls_active() -> Vec<crate::engine::GroupCallInfo> => |i| Ok(i.group_calls_active());
     group_call_signal(req: crate::engine::GroupCallSignalRequest) -> () => |i| i.group_call_signal(req).await;
     group_call_recording(req: crate::engine::GroupCallRecordingRequest) -> crate::engine::GroupCallInfo => |i| i.group_call_recording(req).await;
+    group_call_sfu(req: ConvReq) -> crate::engine::GroupCallSfuAccess => |i| i.group_call_sfu(&req.conversation_id).await;
+    group_call_sfu_join(req: crate::engine::GroupCallSfuJoinRequest) -> crate::engine::GroupCallSfuAnswer => |i| i.group_call_sfu_join(req).await;
+    group_call_keys(req: ConvReq) -> Vec<crate::engine::GroupCallKeyEvent> => |i| i.group_call_keys(&req.conversation_id);
+    group_call_key_request(req: crate::engine::GroupCallKeyRequest) -> () => |i| i.group_call_key_request(req);
+    group_call_sfu_retag(req: ConvReq) -> crate::engine::GroupCallSfuAccess => |i| i.group_call_sfu_retag(&req.conversation_id).await;
     // Scheduled conferences (engine/conferences.rs).
     create_conference(req: crate::engine::conferences::CreateConferenceRequest) -> crate::engine::conferences::Conference => |i| i.create_conference(req).await;
     list_conferences() -> Vec<crate::engine::conferences::Conference> => |i| i.list_conferences();
     get_conference(req: ConvReq) -> Option<crate::engine::conferences::Conference> => |i| i.get_conference(&req.conversation_id);
     cancel_conference(req: ConvReq) -> crate::engine::conferences::Conference => |i| i.cancel_conference(&req.conversation_id).await;
+    // Call links (engine/call_links.rs).
+    create_call_link(req: crate::engine::call_links::CreateCallLinkRequest) -> crate::engine::call_links::CallLink => |i| i.create_call_link(req).await;
+    list_call_links() -> Vec<crate::engine::call_links::CallLink> => |i| i.list_call_links();
+    get_call_link(req: ConvReq) -> Option<crate::engine::call_links::CallLink> => |i| i.get_call_link(&req.conversation_id);
+    update_call_link(req: crate::engine::call_links::UpdateCallLinkRequest) -> crate::engine::call_links::CallLink => |i| i.update_call_link(req).await;
+    reset_call_link(req: ConvReq) -> crate::engine::call_links::CallLink => |i| i.reset_call_link(&req.conversation_id).await;
+    set_call_link_on(req: crate::engine::call_links::CallLinkOnRequest) -> crate::engine::call_links::CallLink => |i| i.set_call_link_on(req).await;
+    delete_call_link(req: ConvReq) -> () => |i| i.delete_call_link(&req.conversation_id).await;
     // Recordings of conference calls kept on this device (engine/recordings.rs).
     recording_begin(req: crate::engine::recordings::RecordingBeginRequest) -> crate::engine::recordings::Recording => |i| i.recording_begin(req);
     recording_append(req: crate::engine::recordings::RecordingAppendRequest) -> crate::engine::recordings::Recording => |i| i.recording_append(req).await;
@@ -652,18 +868,35 @@ rpc_table! {
     get_edit_history(req: MessageIdReq) -> Vec<EditVersion> => |i| i.get_edit_history(&req.message_id);
     open_view_once(req: MessageIdReq) -> Attachment => |i| i.open_view_once(&req.message_id).await;
     view_once_done(req: MessageIdReq) -> () => |i| i.view_once_done(&req.message_id);
+    open_view_once_text(req: MessageIdReq) -> crate::engine::view_once::ViewOnceText => |i| i.open_view_once_text(&req.message_id);
+    // Screenshot notices (engine/screen_capture.rs).
+    report_screen_capture(req: crate::engine::screen_capture::ScreenCaptureRequest) -> bool => |i| i.report_screen_capture(req);
     download_attachment(req: AttachmentReq) -> () => |i| i.download_attachment(&req.message_id, &req.attachment_id).await;
     save_attachment(req: SaveAttachmentReq) -> () => |i| i.save_attachment(&req.message_id, &req.attachment_id, &req.dest_path).await;
+    // Asking our other devices for an attachment this device cannot download (engine/attachment_backfill.rs).
+    request_attachment_from_devices(req: crate::engine::attachment_backfill::AttachmentRequestReq) -> () => |i| i.request_attachment_from_devices(req);
+    // Local backups to a folder (engine/backup.rs).
+    local_backup_settings() -> crate::engine::backup::LocalBackupSettings => |i| i.local_backup_settings();
+    local_backup_set_settings(req: crate::engine::backup::LocalBackupSettingsPatch) -> crate::engine::backup::LocalBackupSettings => |i| i.local_backup_set_settings(req);
+    local_backup_run() -> crate::engine::backup::LocalBackupResult => |i| i.local_backup_run().await;
+    local_backup_inspect(req: crate::engine::backup::BackupPathRequest) -> crate::engine::backup::BackupInfo => |i| i.local_backup_inspect(&req.path);
+    local_backup_restore(req: crate::engine::backup::BackupPathRequest) -> crate::engine::backup::RestoreResult => |i| i.local_backup_restore(&req.path).await;
     // The user's export of a conversation (engine/export.rs): the UI writes the transcript.
     export_conversation(req: crate::engine::export::ExportConversationRequest) -> crate::engine::export::ExportResult => |i| i.export_conversation(req).await;
     search_messages(req: SearchReq) -> Vec<Message> => |i| i.search_messages(&req.query, req.conversation_id.as_deref(), req.limit);
     list_media(req: MediaReq) -> Vec<Message> => |i| i.list_media(&req.conversation_id, &req.kind, req.limit);
     create_group(req: CreateGroupRequest) -> Conversation => |i| i.create_group(req).await;
+    clone_group(req: CloneGroupReq) -> Conversation => |i| i.clone_group(&req.conversation_id, req.name).await;
     group_for_call(req: CallGroupRequest) -> Conversation => |i| i.group_for_call(req).await;
     get_group_info(req: ConvReq) -> GroupInfo => |i| i.group_info(&req.conversation_id);
     update_group(req: UpdateGroupRequest) -> GroupInfo => |i| i.update_group(req).await;
     add_group_members(req: MembersReq) -> GroupInfo => |i| i.add_group_members(&req.conversation_id, req.account_ids).await;
-    remove_group_member(req: MemberReq) -> GroupInfo => |i| i.remove_group_member(&req.conversation_id, &req.account_id).await;
+    remove_group_member(req: MemberReq) -> GroupInfo => |i| i.remove_group_member_with(&req.conversation_id, &req.account_id, req.delete_messages).await;
+    // Group admin tools (engine/group_admin.rs).
+    set_member_label(req: MemberLabelReq) -> GroupInfo => |i| i.set_member_label(&req.conversation_id, &req.account_id, req.label.as_deref());
+    set_labels_admins_only(req: LabelsRuleReq) -> GroupInfo => |i| i.set_labels_admins_only(&req.conversation_id, req.admins_only);
+    end_group(req: ConvReq) -> GroupInfo => |i| i.end_group(&req.conversation_id).await;
+    delete_ended_group(req: ConvReq) -> () => |i| i.delete_ended_group(&req.conversation_id).await;
     set_group_admin(req: AdminReq) -> GroupInfo => |i| i.set_group_admin(&req.conversation_id, &req.account_id, req.admin).await;
     leave_group(req: ConvReq) -> () => |i| i.leave_group(&req.conversation_id).await;
     set_push_token(req: PushTokenReq) -> () => |i| i.set_push_token(&req.provider, &req.token).await;

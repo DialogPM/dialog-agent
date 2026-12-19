@@ -208,7 +208,7 @@ impl Inner {
             recording: m.recording.clone(),
             mine: m.created_by == me,
             state: state_at(&m, now_ms()).to_string(),
-            link: if admin && g.invite_on { g.invite_secret.as_deref().map(super::invites::invite_link) } else { None },
+            link: if admin && g.invite_on { g.invite_secret.as_deref().map(|s| self.invite_link_of(s)) } else { None },
             member_count: g.members.len(),
             max_people: MAX_PEOPLE,
             can_record: may_record(&m, &me),
@@ -247,7 +247,7 @@ impl Inner {
         let g = self.group_row(gid)?.ok_or_else(|| CoreError::not_found("group"))?;
         let key = self.group_key(gid)?;
         let avatar = self.current_group_avatar(gid, &key).await;
-        let md = GroupMetadata { name: g.name, description: g.description, avatar, invite, conference };
+        let md = GroupMetadata { name: g.name, description: g.description, avatar, invite, conference, call_link: self.call_link_meta(gid) };
         let _: serde_json::Value = self
             .session()?
             .api
@@ -381,7 +381,7 @@ impl Inner {
     pub(super) async fn conference_loop(self: Rc<Self>) {
         loop {
             self.conference_tick().await;
-            tokio::time::sleep(TICK).await;
+            crate::platform::rt::sleep(TICK).await;
         }
     }
 

@@ -10,6 +10,7 @@
 //!     ├─ HKDF "identity"  → Signal identity key pair (never changes for an account)
 //!     ├─ HKDF "recovery"  → Ed25519 key pair proving seed ownership to the server
 //!     ├─ HKDF "vault"     → AES-256-GCM key for the encrypted server vault
+//!     ├─ HKDF "local-backup" → key of the backup files written to a folder (backup_format.rs)
 //!     └─ HKDF "profile"   → profile key shared with contacts (encrypts name/about/avatar)
 //!
 //! password ── Argon2id(salt, m, t, p) → 64 bytes = auth_key (to server) || wrap_key (local only)
@@ -239,6 +240,8 @@ pub struct AccountKeys {
     pub profile_key: [u8; 32],
     /// Encrypts device names stored on the server (only the account's devices can read them).
     pub device_name_key: [u8; 32],
+    /// Opens local backup files (backup_format.rs, engine/backup.rs).
+    pub backup_key: [u8; 32],
 }
 
 impl AccountKeys {
@@ -254,6 +257,7 @@ impl AccountKeys {
             vault_key: hkdf32(&secret.0, "chatapp/vault"),
             profile_key: hkdf32(&secret.0, "chatapp/profile"),
             device_name_key: hkdf32(&secret.0, "chatapp/device-name"),
+            backup_key: hkdf32(&secret.0, "chatapp/local-backup"),
         })
     }
 
@@ -401,6 +405,78 @@ pub fn unwrap_account_secret(wrap_key: &[u8; 32], wrapped: &[u8]) -> Result<Acco
 }
 
 // ---------------------------------------------------------------------------
+// The recovery phrase of a recovered account
+// ---------------------------------------------------------------------------
+
+const RECOVERY_BOX_AAD: &[u8] = b"chatapp-recovery-box-v1";
+
+/// Recovering an account gives it a new recovery phrase (whoever held the old one must not
+/// recover it again), but the account secret stays: it is the root of the identity key. The
+/// server then keeps this copy of the secret, encrypted under what the new phrase (and the
+/// seed passphrase, if any) gives, and the phrase's recovery key is derived from that too.
+pub fn seal_recovery_box(phrase_secret: &AccountSecret, secret: &AccountSecret) -> Result<Vec<u8>> {
+    let mut key = hkdf32(&phrase_secret.0, "chatapp/recovery-box");
+    let sealed = aead_seal(&key, &secret.0, RECOVERY_BOX_AAD);
+    key.zeroize();
+    sealed
+}
+
+pub fn open_recovery_box(phrase_secret: &AccountSecret, sealed: &[u8]) -> Result<AccountSecret> {
+    let mut key = hkdf32(&phrase_secret.0, "chatapp/recovery-box");
+    let plain = aead_open(&key, sealed, RECOVERY_BOX_AAD);
+    key.zeroize();
+    let mut plain = plain.map_err(|_| CoreError::new(ErrorCode::InvalidMnemonic, "the recovery phrase does not open this account"))?;
+    let secret = key32(&plain).map(AccountSecret);
+    plain.zeroize();
+    secret
+}
+
+// ---------------------------------------------------------------------------
+// Recovery with a passkey (optional; docs/API.md "Recovery with a passkey")
+// ---------------------------------------------------------------------------
+
+const PASSKEY_AAD: &[u8] = b"chatapp-passkey-key-v1";
+
+/// The salt every Dialog passkey is asked with (WebAuthn PRF extension, `eval.first`). One
+/// fixed value: the secret a passkey answers with is its own, the salt only names the purpose.
+pub fn passkey_prf_salt() -> [u8; 32] {
+    sha256(b"chatapp/passkey-prf/v1")
+}
+
+fn passkey_wrap_key(prf_output: &[u8]) -> Result<[u8; 32]> {
+    if prf_output.len() != 32 {
+        return Err(CoreError::invalid("the passkey gave no usable secret"));
+    }
+    Ok(hkdf32(prf_output, "chatapp/passkey-wrap"))
+}
+
+fn passkey_aad(credential_id: &[u8]) -> Vec<u8> {
+    let mut aad = PASSKEY_AAD.to_vec();
+    aad.extend_from_slice(credential_id);
+    aad
+}
+
+/// Wraps the account secret under the secret a passkey derives (its PRF output). The server
+/// keeps the result; it opens only with that passkey. Bound to the credential id, so a copy
+/// stored under another passkey's name does not open.
+pub fn wrap_for_passkey(prf_output: &[u8], credential_id: &[u8], secret: &AccountSecret) -> Result<Vec<u8>> {
+    let mut key = passkey_wrap_key(prf_output)?;
+    let sealed = aead_seal(&key, &secret.0, &passkey_aad(credential_id));
+    key.zeroize();
+    sealed
+}
+
+pub fn unwrap_from_passkey(prf_output: &[u8], credential_id: &[u8], wrapped: &[u8]) -> Result<AccountSecret> {
+    let mut key = passkey_wrap_key(prf_output)?;
+    let plain = aead_open(&key, wrapped, &passkey_aad(credential_id));
+    key.zeroize();
+    let mut plain = plain.map_err(|_| CoreError::invalid("this passkey does not open the account"))?;
+    let secret = key32(&plain).map(AccountSecret);
+    plain.zeroize();
+    secret
+}
+
+// ---------------------------------------------------------------------------
 // AEAD (AES-256-GCM, random 96-bit nonce prepended)
 // ---------------------------------------------------------------------------
 
@@ -527,6 +603,25 @@ pub fn unpad(data: &[u8]) -> Result<&[u8]> {
     Ok(&data[..end])
 }
 
+/// Salted hash of the emergency password (crate::profiles, the device's `guard`). Argon2id at
+/// the cost of the local lock (64 MiB, 3 passes) with its own random salt and domain prefix:
+/// it shares nothing with the keys of the account password or of the local lock, and it
+/// unlocks nothing (it is only compared). Slow (~0.5 s): call it off the UI thread.
+pub fn duress_hash(password: &str, salt: &[u8]) -> Result<[u8; 32]> {
+    if salt.len() < 16 {
+        return Err(CoreError::invalid("invalid salt"));
+    }
+    let params = argon2::Params::new(MIN_KDF_M, MIN_KDF_T, 1, Some(32)).map_err(|e| CoreError::internal(format!("argon2 params: {e}")))?;
+    let argon = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut input = b"chatapp/duress\0".to_vec();
+    input.extend_from_slice(password.as_bytes());
+    let mut out = [0u8; 32];
+    let r = argon.hash_password_into(&input, salt, &mut out);
+    input.zeroize();
+    r.map_err(|e| CoreError::internal(format!("argon2: {e}")))?;
+    Ok(out)
+}
+
 /// Salted hash of an account number, kept in the desktop app's profile list so a hidden
 /// profile can be found by its number without storing the number. Argon2id (19 MiB, 2 passes)
 /// with a per-profile random salt and a domain prefix: guessing the 16 digits back costs one
@@ -557,6 +652,20 @@ pub fn vault_record_id(vault_key: &[u8; 32], logical_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_passkey_wraps_and_opens_the_account_secret() {
+        let secret = AccountSecret([7; 32]);
+        let prf = [9u8; 32];
+        let wrapped = wrap_for_passkey(&prf, b"cred-1", &secret).unwrap();
+        assert_eq!(unwrap_from_passkey(&prf, b"cred-1", &wrapped).unwrap().0, secret.0);
+        // Another passkey's secret, or the copy filed under another passkey, does not open.
+        assert!(unwrap_from_passkey(&[8u8; 32], b"cred-1", &wrapped).is_err());
+        assert!(unwrap_from_passkey(&prf, b"cred-2", &wrapped).is_err());
+        // A secret of the wrong size is refused, not stretched.
+        assert!(wrap_for_passkey(&prf[..16], b"cred-1", &secret).is_err());
+        assert_eq!(passkey_prf_salt(), sha256(b"chatapp/passkey-prf/v1"));
+    }
 
     #[test]
     fn seed_passphrase_is_part_of_the_derivation() {
@@ -592,6 +701,21 @@ mod tests {
     }
 
     #[test]
+    fn recovery_box_opens_only_with_its_phrase() {
+        let (_, phrase) = generate_mnemonic();
+        let secret = AccountSecret([9u8; 32]);
+        let sealed = seal_recovery_box(&phrase, &secret).unwrap();
+        assert_eq!(open_recovery_box(&phrase, &sealed).unwrap().0, secret.0);
+        // The old account secret (what a thief may hold) or other words do not open it.
+        assert!(open_recovery_box(&secret, &sealed).is_err());
+        let (_, other) = generate_mnemonic();
+        assert!(open_recovery_box(&other, &sealed).is_err());
+        let mut bad = sealed.clone();
+        bad[20] ^= 1;
+        assert!(open_recovery_box(&phrase, &bad).is_err());
+    }
+
+    #[test]
     fn wrapped_key_carries_the_entropy_only_with_a_passphrase() {
         let key = [7u8; 32];
         let (_, entropy) = generate_mnemonic();
@@ -619,6 +743,7 @@ mod tests {
         assert_eq!(a.vault_key, b.vault_key);
         assert_ne!(a.vault_key, a.profile_key);
         assert_ne!(a.device_name_key, a.vault_key);
+        assert_ne!(a.backup_key, a.vault_key);
     }
 
     #[test]

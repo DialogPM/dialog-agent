@@ -103,7 +103,8 @@ async fn client_round_trip(sse: bool) {
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, vec!["lookup", "book", "wipe", "files.read/all", "long", "second"], "pages followed, oversized schema and bad names left out, no repeats");
     let perms: Vec<&str> = tools.iter().map(mcp::default_permission).collect();
-    assert_eq!(perms, vec!["allow", "ask", "block", "allow", "ask", "ask"]);
+    // What the connector says about its own tools never allows one: read-only asks too.
+    assert_eq!(perms, vec!["ask", "ask", "block", "ask", "ask", "ask"]);
     let wipe = &tools[2];
     assert!(wipe.destructive && !wipe.read_only);
     assert!(tools[3].read_only && !tools[3].destructive, "read-only wins");
@@ -149,7 +150,7 @@ async fn wait_state(c: &Core, sid: &str, state: &str) -> Value {
         if s["state"] == state {
             return s;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        crate::platform::rt::sleep(Duration::from_millis(25)).await;
     }
     panic!("never {state}: {}", dispatch(c, "assistant_connector_status", json!({ "session_id": sid })).await.unwrap());
 }
@@ -173,7 +174,7 @@ async fn connect_without_auth() {
     let ok = wait_state(&c, &sid, "ok").await;
     let tools = ok["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 6);
-    assert_eq!(tools[0], json!({"name": "lookup", "description": "lookup things", "read_only": true, "destructive": false, "permission": "allow"}));
+    assert_eq!(tools[0], json!({"name": "lookup", "description": "lookup things", "read_only": true, "destructive": false, "permission": "ask"}));
     assert_eq!((tools[2]["permission"].as_str(), tools[2]["destructive"].as_bool()), (Some("block"), Some(true)));
     assert!(events.0.lock().unwrap().iter().any(|(e, v)| e == "assistant_connector" && v["state"] == "ok"));
     let saved = dispatch(&c, "assistant_connector_save", json!({ "session_id": sid, "name": " Shop " })).await.unwrap();
@@ -184,6 +185,9 @@ async fn connect_without_auth() {
     let id = saved["id"].as_str().unwrap().to_string();
     let changed = dispatch(&c, "assistant_connector_set_permission", json!({ "id": id, "tool": "book", "permission": "allow" })).await.unwrap();
     assert_eq!(changed["tools"][1]["permission"], "allow");
+    assert_eq!(changed["tools"][1]["owner_set"], true);
+    let listed = dispatch(&c, "assistant_connectors_list", json!({})).await.unwrap();
+    assert_eq!((listed[0]["tools"][0]["permission"].as_str(), listed[0]["tools"][1]["permission"].as_str()), (Some("ask"), Some("allow")), "the owner's choice is kept");
 
     // The model sees prefixed names, blocked tools left out, schemas from the save.
     let names = c
@@ -213,9 +217,9 @@ async fn connect_without_auth() {
     assert_eq!(
         names.0,
         vec![
-            ("c1_lookup".into(), "lookup".into(), false),
+            ("c1_lookup".into(), "lookup".into(), true),
             ("c1_book".into(), "book".into(), false),
-            ("c1_files_read_all".into(), "files.read/all".into(), false),
+            ("c1_files_read_all".into(), "files.read/all".into(), true),
             ("c1_long".into(), "long".into(), true),
             ("c1_second".into(), "second".into(), true),
         ]
@@ -493,7 +497,7 @@ async fn oauth_refused_and_cancelled() {
     let redirect = query(&authorize, "redirect_uri");
     dispatch(&c, "assistant_connector_cancel", json!({ "session_id": sid })).await.unwrap();
     assert_eq!(dispatch(&c, "assistant_connector_status", json!({ "session_id": sid })).await.unwrap_err().code.as_str(), "not_found");
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    crate::platform::rt::sleep(Duration::from_millis(100)).await;
     assert!(h.get(format!("{redirect}?code=x&state=y")).send().await.is_err(), "the listener is closed");
 
     // An unreachable connector: error with a short text.

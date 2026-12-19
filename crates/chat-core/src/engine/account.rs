@@ -24,8 +24,8 @@ const KYBER_BATCH: u32 = 50;
 const PREKEY_LOW: i64 = 20;
 const SIGNED_PREKEY_ROTATION_MS: i64 = 7 * 24 * 3600 * 1000;
 
-async fn derive_password(password: String, kdf: KdfParams) -> Result<crypto::PasswordKeys> {
-    tokio::task::spawn_blocking(move || crypto::derive_password_keys(&password, &kdf))
+pub(super) async fn derive_password(password: String, kdf: KdfParams) -> Result<crypto::PasswordKeys> {
+    crate::platform::rt::spawn_blocking(move || crypto::derive_password_keys(&password, &kdf))
         .await
         .ctx("password derivation task")?
 }
@@ -39,7 +39,7 @@ async fn derive_seed_secret(entropy: AccountSecret, passphrase: String) -> Resul
         return Ok(entropy);
     }
     let passphrase = zeroize::Zeroizing::new(passphrase);
-    tokio::task::spawn_blocking(move || crypto::apply_seed_passphrase(&entropy, &passphrase))
+    crate::platform::rt::spawn_blocking(move || crypto::apply_seed_passphrase(&entropy, &passphrase))
         .await
         .ctx("seed passphrase derivation task")?
 }
@@ -77,15 +77,19 @@ impl Inner {
             account,
             default_server_url: self.default_server_url.clone(),
             pending_mnemonic: self.db.borrow().kv_get_json("pending_mnemonic").ok().flatten(),
-            seed_passphrase: matches!(self.seed_entropy(), Ok(Some(_))),
+            mnemonic_replaced: self.db.borrow().kv_get_json("mnemonic_replaced").ok().flatten().unwrap_or(false),
+            seed_passphrase: self.has_seed_passphrase(),
             local_protected: self.local_protected(),
             auto_unlock: self.auto_unlock_enabled(),
+            auto_unlock_plain: self.auto_unlock_plain(),
         }
     }
 
     /// Forgets the recovery phrase kept until the user confirmed having saved it.
     pub fn confirm_mnemonic_saved(&self) -> Result<()> {
-        self.db.borrow().kv_delete("pending_mnemonic")
+        let db = self.db.borrow();
+        db.kv_delete("mnemonic_replaced")?;
+        db.kv_delete("pending_mnemonic")
     }
 
     pub async fn check_server(&self, url: &str) -> Result<ServerInfo> {
@@ -108,7 +112,7 @@ impl Inner {
         })
     }
 
-    fn ensure_logged_out(&self) -> Result<()> {
+    pub(super) fn ensure_logged_out(&self) -> Result<()> {
         if self.session().is_ok() {
             return Err(CoreError::invalid("already logged in"));
         }
@@ -167,6 +171,7 @@ impl Inner {
         self.remember_device_name(device_name);
         self.finish_login(account.clone(), resp.token, &secret, registration_id, &kdf, &wrapped, false).await?;
         self.remember_seed(seed)?;
+        self.note_seed_passphrase(seed.is_some())?;
         self.lock_after_login(password).await;
         // Kept (in the encrypted local database) so it can be shown again if the app is
         // closed before the user confirmed writing it down.
@@ -289,39 +294,95 @@ impl Inner {
     ) -> Result<AccountInfo> {
         self.ensure_logged_out()?;
         validate_password(new_password)?;
+        let entropy = crypto::parse_mnemonic(mnemonic)?;
+        let phrase_secret = derive_seed_secret(entropy.clone(), seed_passphrase.to_string()).await?;
+        self.recover_with_secret(server_url, number, &phrase_secret, &entropy, seed_passphrase, new_password, device_name).await
+    }
+
+    /// The recovery itself, for whoever holds what the recovery phrase gives
+    /// (`phrase_secret`: the 24 words with the seed passphrase applied); a passkey added to
+    /// the account gives it too (engine/passkey.rs). `entropy` is what the words encode.
+    ///
+    /// For an account never recovered before, the phrase secret is the account secret. Once
+    /// recovered, it opens a copy of the account secret kept by the server (the recovery box).
+    /// Either way the recovery makes a new phrase, for the same seed passphrase, and the old
+    /// one stops working: whoever held it, or the account secret, cannot recover the account
+    /// again (security audit of 17 December 2026). The user is shown the new words
+    /// (AppState.pending_mnemonic). A server without the recovery box keeps the old phrase.
+    pub(super) async fn recover_with_secret(
+        self: &Rc<Self>,
+        server_url: &str,
+        number: &str,
+        phrase_secret: &AccountSecret,
+        entropy: &AccountSecret,
+        seed_passphrase: &str,
+        new_password: &str,
+        device_name: &str,
+    ) -> Result<AccountInfo> {
+        self.ensure_logged_out()?;
+        validate_password(new_password)?;
         let url = normalize_server_url(server_url).ok_or_else(|| CoreError::invalid("invalid server URL"))?;
         let number = normalize_number(number).ok_or_else(|| CoreError::invalid("invalid account number"))?;
-        let entropy = crypto::parse_mnemonic(mnemonic)?;
-        let secret = derive_seed_secret(entropy.clone(), seed_passphrase.to_string()).await?;
-        let seed = (!seed_passphrase.is_empty()).then_some(&entropy);
-        let keys = AccountKeys::derive(&secret)?;
+        let phrase_keys = AccountKeys::derive(phrase_secret)?;
         let api = ApiClient::new(&url, None);
+        let wrong_phrase = |e: CoreError| {
+            if e.code == ErrorCode::Unauthorized || e.code == ErrorCode::Forbidden {
+                CoreError::new(ErrorCode::InvalidMnemonic, "the recovery phrase does not match this account")
+            } else {
+                e
+            }
+        };
         #[derive(Deserialize)]
         struct Challenge {
             challenge: String,
         }
         let ch: Challenge = api.post("/v1/auth/recover/challenge", &json!({ "number": number })).await?;
         let challenge = unb64(&ch.challenge)?;
+        let signature = b64(phrase_keys.sign_recovery_challenge(&challenge));
+        #[derive(Deserialize)]
+        struct BoxResp {
+            recovery_box: Option<String>,
+        }
+        let found: Result<BoxResp> = api
+            .post("/v1/auth/recover/box", &json!({ "number": number, "challenge": ch.challenge, "signature": signature }))
+            .await;
+        let (secret, replace) = match found {
+            Ok(BoxResp { recovery_box: Some(sealed) }) => (crypto::open_recovery_box(phrase_secret, &unb64(&sealed)?)?, true),
+            Ok(BoxResp { recovery_box: None }) => (phrase_secret.clone(), true),
+            // A server from before the recovery box: the phrase stays as it is.
+            Err(e) if e.code == ErrorCode::NotFound => (phrase_secret.clone(), false),
+            Err(e) => return Err(wrong_phrase(e)),
+        };
+        // The new phrase, for the same seed passphrase.
+        let new_phrase = if replace {
+            let (words, new_entropy) = crypto::generate_mnemonic();
+            let new_secret = derive_seed_secret(new_entropy.clone(), seed_passphrase.to_string()).await?;
+            let public_key = AccountKeys::derive(&new_secret)?.recovery_public_key();
+            let sealed = crypto::seal_recovery_box(&new_secret, &secret)?;
+            Some((words, new_entropy, public_key, sealed))
+        } else {
+            None
+        };
+        // What the words encode is kept next to the account secret whenever it differs from it
+        // (a seed passphrase, or a phrase that opens the recovery box), to show them again.
+        let words_entropy = new_phrase.as_ref().map_or(entropy, |p| &p.1);
+        let seed = (!crypto::ct_eq(&words_entropy.0, &secret.0)).then(|| words_entropy.clone());
         let kdf = KdfParams::new_random();
         let pw = derive_password(new_password.to_string(), kdf.clone()).await?;
         let registration_id = new_registration_id();
-        let wrapped = crypto::wrap_account_secret(&pw.wrap_key, &secret, seed)?;
+        let wrapped = crypto::wrap_account_secret(&pw.wrap_key, &secret, seed.as_ref())?;
         let req = RecoverReq {
             number,
             challenge: ch.challenge.clone(),
-            signature: b64(keys.sign_recovery_challenge(&challenge)),
+            signature,
             kdf: kdf.clone(),
             auth_key: b64(pw.auth_key),
             wrapped_account_key: b64(&wrapped),
             device: device_dto(&self.platform, registration_id),
+            new_recovery_public_key: new_phrase.as_ref().map(|p| b64(p.2)),
+            recovery_box: new_phrase.as_ref().map(|p| b64(&p.3)),
         };
-        let resp: LoginResp = api.post("/v1/auth/recover", &req).await.map_err(|e| {
-            if e.code == ErrorCode::Unauthorized || e.code == ErrorCode::Forbidden {
-                CoreError::new(ErrorCode::InvalidMnemonic, "the recovery phrase does not match this account")
-            } else {
-                e
-            }
-        })?;
+        let resp: LoginResp = api.post("/v1/auth/recover", &req).await.map_err(wrong_phrase)?;
         let account = AccountInfo {
             account_id: resp.account_id,
             number: resp.number,
@@ -330,7 +391,14 @@ impl Inner {
         };
         self.remember_device_name(device_name);
         self.finish_login(account.clone(), resp.token, &secret, registration_id, &kdf, &wrapped, true).await?;
-        self.remember_seed(seed)?;
+        self.remember_seed(seed.as_ref())?;
+        self.note_seed_passphrase(!seed_passphrase.is_empty())?;
+        if let Some((words, ..)) = &new_phrase {
+            // Shown once, like the phrase of a new account, until the user confirms writing it down.
+            let db = self.db.borrow();
+            db.kv_set_json("pending_mnemonic", words)?;
+            db.kv_set_json("mnemonic_replaced", &true)?;
+        }
         self.lock_after_login(new_password).await;
         Ok(account)
     }
@@ -411,7 +479,7 @@ impl Inner {
         self.wipe_local("logout")
     }
 
-    fn stored_kdf(&self) -> Result<KdfParams> {
+    pub(super) fn stored_kdf(&self) -> Result<KdfParams> {
         self.db.borrow().kv_get_json("kdf")?.ok_or_else(|| CoreError::internal("kdf parameters missing"))
     }
 
@@ -485,10 +553,45 @@ impl Inner {
 
     pub(super) fn remember_seed(&self, seed: Option<&AccountSecret>) -> Result<()> {
         let db = self.db.borrow();
+        // Whether the words need a seed passphrase is known again once it is noted.
+        db.kv_delete("seed_passphrase")?;
         match seed {
             Some(s) => db.kv_set("seed_entropy", &s.0),
             None => db.kv_delete("seed_entropy"),
         }
+    }
+
+    pub(super) fn note_seed_passphrase(&self, with: bool) -> Result<()> {
+        self.db.borrow().kv_set_json("seed_passphrase", &with)
+    }
+
+    /// Whether recovering the account takes a seed passphrase besides the 24 words. Before
+    /// any recovery replaced the phrase, the words are stored apart from the account secret
+    /// only for that reason; after one they always are, and the device that recovered (or
+    /// created) the account notes the answer. Other devices learn it from the recovery box
+    /// (`learn_seed_passphrase`).
+    pub(super) fn has_seed_passphrase(&self) -> bool {
+        match self.db.borrow().kv_get_json::<bool>("seed_passphrase") {
+            Ok(Some(with)) => with,
+            _ => matches!(self.seed_entropy(), Ok(Some(_))),
+        }
+    }
+
+    /// For a device that logged in with the password or was linked: the recovery box opens
+    /// with the words alone exactly when there is no seed passphrase.
+    pub(super) fn learn_seed_passphrase(&self, recovery_box: Option<&str>) -> Result<()> {
+        if matches!(self.db.borrow().kv_get_json::<bool>("seed_passphrase"), Ok(Some(_))) {
+            return Ok(());
+        }
+        let Some(words) = self.seed_entropy()? else {
+            return Ok(());
+        };
+        let with = match recovery_box {
+            Some(sealed) => crypto::open_recovery_box(&words, &unb64(sealed)?).is_err(),
+            // Never recovered since: the words are kept apart only for a seed passphrase.
+            None => true,
+        };
+        self.note_seed_passphrase(with)
     }
 
     pub async fn delete_account(&self, password: &str) -> Result<()> {
@@ -547,8 +650,19 @@ impl Inner {
     fn new_kyber_prekey(&self, last_resort: bool) -> Result<SignedKeyDto> {
         let s = self.session()?;
         let id = self.db.borrow().next_counter("next_kyber_prekey_id", rand::rng().random_range(1..1_000_000))? as u32;
+        #[cfg(not(target_arch = "wasm32"))]
         let record =
             KyberPreKeyRecord::generate(kem::KeyType::Kyber1024, KyberPreKeyId::from(id), s.keys.identity.private_key())?;
+        // `generate` reads `SystemTime::now()`, which panics in the browser: the same steps with
+        // the platform clock.
+        #[cfg(target_arch = "wasm32")]
+        let record = {
+            let mut rng = rand::TryRngCore::unwrap_err(rand::rngs::OsRng);
+            let key_pair = kem::KeyPair::generate(kem::KeyType::Kyber1024, &mut rng);
+            let signature = s.keys.identity.private_key().calculate_signature(&key_pair.public_key.serialize(), &mut rng)?.into_vec();
+            let ts = libsignal_protocol::Timestamp::from_epoch_millis(now_ms() as u64);
+            KyberPreKeyRecord::new(KyberPreKeyId::from(id), ts, &key_pair, &signature)
+        };
         self.db.borrow().conn.execute(
             "INSERT OR REPLACE INTO kyber_prekeys (id, record, last_resort, created_at) VALUES (?1, ?2, ?3, ?4)",
             params![id, record.serialize()?, last_resort as i64, now_ms()],
@@ -630,6 +744,9 @@ impl Inner {
         let s = self.session()?;
         let dto: AccountDto = s.api.get("/v1/account").await?;
         let local_password_outdated = self.local_kdf_outdated(&dto);
+        if let Err(e) = self.learn_seed_passphrase(dto.recovery_box.as_deref()) {
+            log::warn!("cannot tell whether the recovery phrase has a seed passphrase: {e}");
+        }
         let mut privacy = self.privacy()?;
         if privacy.last_seen != dto.privacy.last_seen {
             privacy.last_seen = dto.privacy.last_seen.clone();

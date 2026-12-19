@@ -5,19 +5,24 @@
 //! same crate is used by the desktop app today and by the mobile apps later.
 
 pub mod api;
+pub mod backup_format;
 pub mod content;
 pub mod crypto;
 pub mod db;
 pub mod engine;
+pub mod guard;
 pub mod keytrans;
 pub mod media_crypto;
 pub mod error;
 pub mod model;
+pub mod platform;
 pub mod profiles;
 pub mod revocation;
 pub mod rpc;
 pub mod sanitize;
+pub mod secrets;
 pub mod store;
+pub mod transfer_crypto;
 pub mod util;
 pub mod voice_mask;
 

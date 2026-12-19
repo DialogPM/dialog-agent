@@ -82,6 +82,10 @@ pub struct MessageRow {
     pub assistant_meta: Option<AssistantMeta>,
     /// The session the message belongs to (engine/sessions.rs).
     pub session_id: Option<String>,
+    /// Deleted for everyone by this group admin (not its author).
+    pub deleted_by: Option<String>,
+    /// View-once only: seconds it stays visible once opened (0: until closed).
+    pub visible_for: i64,
 }
 
 impl MessageRow {
@@ -94,7 +98,7 @@ impl MessageRow {
 
 pub const MESSAGE_COLUMNS: &str = "id, conversation_id, sender_account_id, outgoing, kind, body, attachments_json, \
     location_json, reply_to_id, forwarded, status, sent_at, received_at, edited_at, deleted, expires_in, expires_at, system_json, contacts_json, mentions_json, view_once, status_reason, \
-    assistant, wants_human, assistant_meta, session_id";
+    assistant, wants_human, assistant_meta, session_id, deleted_by, visible_for";
 
 pub fn message_from_row(r: &Row) -> rusqlite::Result<MessageRow> {
     let atts: String = r.get(6)?;
@@ -130,6 +134,8 @@ pub fn message_from_row(r: &Row) -> rusqlite::Result<MessageRow> {
         wants_human: r.get(23)?,
         assistant_meta: assistant_meta.and_then(|m| serde_json::from_str(&m).ok()),
         session_id: r.get(25)?,
+        deleted_by: r.get(26)?,
+        visible_for: r.get(27)?,
     })
 }
 
@@ -176,6 +182,11 @@ impl Inner {
         if m.system.is_none() {
             let cleared: Option<i64> = self.db.borrow().kv_get_json(&format!("history_cleared:{}", m.conversation_id))?;
             if cleared.is_some_and(|before| m.sent_at <= before) {
+                return Ok(false);
+            }
+            // Groups (engine/group_admin.rs): nothing arrives after the group ended, nor a late
+            // copy of a message an admin deleted with all of its sender's messages.
+            if !m.outgoing && (self.sent_after_end(&m.conversation_id, m.sent_at) || self.deleted_with_member(&m.conversation_id, &m.sender_account_id, m.sent_at)) {
                 return Ok(false);
             }
         }
@@ -263,16 +274,58 @@ impl Inner {
     /// Converts a stored row to the UI model.
     pub fn message_model(&self, row: &MessageRow) -> Result<Message> {
         let me = self.me().unwrap_or_default();
+        let quoted_model = |q: MessageRow, group_id: Option<String>, group_name: Option<String>| QuotedMessage {
+            id: q.id.clone(),
+            sender_name: if q.sender_account_id == me { "You".into() } else { self.member_name(&row.conversation_id, &q.sender_account_id) },
+            kind: q.kind.clone(),
+            // A view-once message is never quoted with its content (engine/view_once.rs).
+            text: if q.deleted || q.view_once != 0 { None } else { q.body.clone() },
+            thumbnail: if q.deleted || q.view_once != 0 { None } else { q.attachments.first().and_then(|a| a.thumbnail.clone()) },
+            group_id,
+            group_name,
+        };
+        // Whether the quoted message is one of ours. Only a message that is on this device,
+        // by its author's account id: never the name shown (a member may be called "You"), and
+        // never what the reply says about a message we do not have.
+        let mut quotes_mine = false;
+        let mut mine = |q: &MessageRow| quotes_mine = !me.is_empty() && q.sender_account_id == me;
         let reply_to = match &row.reply_to_id {
-            Some(qid) => self.message_row(qid)?.map(|q| QuotedMessage {
-                id: q.id.clone(),
-                sender_name: if q.sender_account_id == me { "You".into() } else { self.member_name(&row.conversation_id, &q.sender_account_id) },
-                kind: q.kind.clone(),
-                text: if q.deleted { None } else { q.body.clone() },
-                thumbnail: if q.deleted || q.view_once != 0 { None } else { q.attachments.first().and_then(|a| a.thumbnail.clone()) },
-            }),
+            // A private reply (engine/private_replies.rs): the group message when it is here,
+            // else the text the reply carried.
+            Some(qid) => match self.private_quote_view(&row.id, qid)? {
+                Some(v) => match v.quoted {
+                    Some(q) => {
+                        mine(&q);
+                        Some(quoted_model(q, Some(v.group_id), v.group_name))
+                    }
+                    None => v.text.map(|text| QuotedMessage {
+                        id: qid.clone(),
+                        // Our own reply quoted the peer (checked when it was sent). A received
+                        // one has only the sender's word for what it quotes: anyone can send a
+                        // made-up id and text, so the quote has no author (and is not "a reply
+                        // to us").
+                        sender_name: if row.outgoing {
+                            let peer = self.conversation_row(&row.conversation_id).ok().and_then(|c| c.peer_account_id);
+                            peer.map(|p| self.member_name(&row.conversation_id, &p)).unwrap_or_default()
+                        } else {
+                            String::new()
+                        },
+                        kind: "text".into(),
+                        text: Some(text),
+                        thumbnail: None,
+                        group_id: Some(v.group_id),
+                        group_name: None,
+                    }),
+                },
+                None => self.message_row(qid)?.map(|q| {
+                    mine(&q);
+                    quoted_model(q, None, None)
+                }),
+            },
             None => None,
         };
+        // Someone answered one of our messages (muted chats may still notify, engine/chat_alerts.rs).
+        let replies_to_me = !row.outgoing && !row.deleted && reply_to.is_some() && quotes_mine;
         let reactions = {
             let db = self.db.borrow();
             let mut st = db.conn.prepare("SELECT account_id, emoji FROM reactions WHERE message_id = ?1 ORDER BY ts")?;
@@ -311,7 +364,8 @@ impl Inner {
             sender_name: if row.outgoing { "You".into() } else { self.member_name(&row.conversation_id, &row.sender_account_id) },
             outgoing: row.outgoing,
             kind: row.kind.clone(),
-            text: if row.deleted { None } else { row.body.clone() },
+            // A view-once text is shown only through `open_view_once_text`.
+            text: if row.deleted || view_once { None } else { row.body.clone() },
             attachments: if row.deleted {
                 vec![]
             } else {
@@ -320,6 +374,7 @@ impl Inner {
                     .map(|a| Attachment {
                         thumbnail: if request || view_once { None } else { a.thumbnail.clone() },
                         local_path: if view_once { None } else { a.local_path.clone() },
+                        backfill: self.backfill_state(&row.id, &a.id),
                         ..Attachment::from(a)
                     })
                     .collect()
@@ -338,16 +393,26 @@ impl Inner {
             expires_at: row.expires_at,
             system,
             mentions_me: !row.deleted && row.mentions.iter().any(|m| m.account_id == me),
+            replies_to_me,
             mentions: if row.deleted { vec![] } else { row.mentions.clone() },
             pinned_until: marks.pinned_until,
             starred: marks.starred_until.is_some(),
             view_once: super::view_once::state_label(row.view_once),
+            visible_for: (view_once && row.visible_for > 0).then_some(row.visible_for),
             buttons: if row.outgoing || row.deleted { Vec::new() } else { self.bot_buttons(&row.id) },
             assistant: row.assistant.clone(),
             wants_human: row.wants_human,
             assistant_meta: if row.outgoing { row.assistant_meta.clone() } else { None },
             prompt: self.prompt_view(row),
             session_id: row.session_id.clone(),
+            poll: self.poll_view(row),
+            live_location: self.live_view(row),
+            deleted_by: row
+                .deleted_by
+                .as_ref()
+                .filter(|_| row.deleted)
+                .map(|a| if *a == me { "You".into() } else { self.member_name(&row.conversation_id, a) }),
+            sender_label: if row.kind == "system" { None } else { self.sender_label(&row.conversation_id, &row.sender_account_id) },
         })
     }
 
@@ -473,18 +538,31 @@ impl Inner {
             [id],
         )?;
         db.conn.execute("DELETE FROM reactions WHERE message_id = ?1", [id])?;
+        // A live location ends with its message (engine/live_location.rs).
+        let live = db.conn.execute("DELETE FROM live_locations WHERE message_id = ?1", [id])? > 0;
+        drop(db);
+        if live {
+            self.emit_live_locations();
+        }
+        // A poll goes with its votes (engine/polls.rs).
+        self.drop_poll(id)
+    }
+
+    /// Records that a group admin (not the author) deleted the message for everyone.
+    pub(super) fn set_deleted_by(&self, id: &str, admin: &str) -> Result<()> {
+        self.db.borrow().conn.execute("UPDATE messages SET deleted_by = ?2 WHERE id = ?1 AND deleted = 1", params![id, admin])?;
         Ok(())
     }
 
     /// Deletes the local files of a message's attachments, unless another message (a
     /// forwarded copy) still uses them.
-    fn remove_attachment_files(&self, message_id: &str, atts: &[StoredAttachment]) {
+    pub(super) fn remove_attachment_files(&self, message_id: &str, atts: &[StoredAttachment]) {
         for a in atts {
             if let Some(p) = &a.local_path {
                 let path = std::path::Path::new(p);
                 // Only delete files we own (inside our media directory).
                 if self.is_own_media(path) && !self.media_shared(p, message_id) {
-                    let _ = std::fs::remove_file(path);
+                    let _ = crate::platform::fs::remove_file(path);
                 }
             }
         }
@@ -552,6 +630,37 @@ impl Inner {
             ),
             params![param, now_ms()],
         )?;
+        if n > 0 {
+            self.expiry_notify.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Starts the disappearing timer of the received messages of a chat that is read without
+    /// receipts (`mark_read` in that mode): those `mark_read` would have marked read (with
+    /// sessions on, the current session's), which stay unread. Nothing is sent.
+    fn start_expiry_timers_unmarked(&self, conv_id: &str) -> Result<()> {
+        use super::sessions::SessionFilter;
+        let filter = self.current_session_filter(conv_id)?;
+        let (cond, sid) = match &filter {
+            None | Some(SessionFilter::All) => ("", None),
+            Some(SessionFilter::Only(s)) => (" AND session_id = ?3", Some(s.as_str())),
+            Some(SessionFilter::Legacy(s)) => (
+                " AND (session_id IS NULL OR session_id = ?3 OR session_id NOT IN (SELECT id FROM chat_sessions WHERE conversation_id = ?1 AND deleted = 0))",
+                Some(s.as_str()),
+            ),
+        };
+        let sql = format!(
+            "UPDATE messages SET expires_at = ?2 + expires_in * 1000
+              WHERE conversation_id = ?1 AND outgoing = 0 AND expires_in > 0 AND expires_at IS NULL{cond}"
+        );
+        let n = {
+            let db = self.db.borrow();
+            match sid {
+                Some(sid) => db.conn.execute(&sql, params![conv_id, now_ms(), sid])?,
+                None => db.conn.execute(&sql, params![conv_id, now_ms()])?,
+            }
+        };
         if n > 0 {
             self.expiry_notify.notify_one();
         }
@@ -671,18 +780,33 @@ impl Inner {
     }
 
     pub async fn send_message(self: &Rc<Self>, req: SendMessageRequest) -> Result<Message> {
-        let conv = self.conversation_row(&req.conversation_id)?;
-        self.check_can_send(&conv)?;
-        // Replying to a message request accepts it.
-        self.accept_on_send(&conv.id)?;
+        let conv_id = req.conversation_id.clone();
+        let m = self.send_message_as(req, new_id(), None).await?;
+        // Replying ends reading without receipts (engine/chat_alerts.rs): the chat is read now.
+        if self.read_incognito(&conv_id) {
+            self.set_read_incognito(&conv_id, false)?;
+            self.mark_read(&conv_id)?;
+        }
+        Ok(m)
+    }
+
+    /// Checks a message about to be sent (or scheduled, engine/scheduled.rs) into `conv`, with
+    /// the kinds of its attachments: the text as it will be stored, its mentions, the shared
+    /// contacts and the view-once visibility time.
+    pub(super) fn check_send_request(
+        &self,
+        conv: &super::conversations::ConversationRow,
+        req: &SendMessageRequest,
+        kinds: &[String],
+    ) -> Result<(Option<String>, Vec<Mention>, Vec<SharedContact>, i64)> {
         // Mentions are ranges in the text as typed; trimming would shift them.
-        let text = req.text.filter(|t| !t.trim().is_empty());
+        let text = req.text.clone().filter(|t| !t.trim().is_empty());
         let mentions = sanitize_mentions(text.as_deref(), &req.mentions);
         let text = if mentions.is_empty() { text.map(|t| t.trim().to_string()) } else { text };
         if text.as_ref().map(|t| t.chars().count() > MAX_TEXT).unwrap_or(false) {
             return Err(CoreError::invalid("message is too long"));
         }
-        if req.attachments.len() > MAX_ATTACHMENTS {
+        if kinds.len() > MAX_ATTACHMENTS {
             return Err(CoreError::invalid("too many attachments"));
         }
         if req.contact_ids.len() > MAX_SHARED_CONTACTS {
@@ -693,29 +817,75 @@ impl Inner {
             .iter()
             .map(|id| self.shared_contact(id))
             .collect::<Result<Vec<_>>>()?;
-        if text.is_none() && req.attachments.is_empty() && req.location.is_none() && contacts.is_empty() {
+        if text.is_none() && kinds.is_empty() && req.location.is_none() && contacts.is_empty() {
             return Err(CoreError::invalid("empty message"));
         }
         if let Some(peer) = &conv.peer_account_id {
-            let text_only = req.attachments.is_empty() && req.location.is_none() && contacts.is_empty() && !req.view_once;
+            let text_only = kinds.is_empty() && req.location.is_none() && contacts.is_empty() && !req.view_once;
             self.check_can_send_to_bot(peer, text_only)?;
         }
-        if req.view_once
+        // A view-once text: text alone (engine/view_once.rs); no mentions (they would show in
+        // the recipients' notifications).
+        let once_text = req.view_once && kinds.is_empty();
+        if once_text {
+            if text.is_none() || req.location.is_some() || !contacts.is_empty() {
+                return Err(CoreError::invalid("a view-once text is text alone"));
+            }
+        } else if req.view_once
             && !super::view_once::valid_view_once_shape(
                 text.is_some() || req.location.is_some() || !contacts.is_empty(),
-                req.attachments.iter().map(|a| a.kind.as_str()),
+                kinds.iter().map(|k| k.as_str()),
             )
         {
             return Err(CoreError::invalid("view-once messages are a single photo, video or voice message without text"));
         }
-        let id = new_id();
-        let mut attachments = Vec::new();
-        for (i, a) in req.attachments.into_iter().enumerate() {
-            attachments.push(self.prepare_outgoing_attachment(&id, i, a).await?);
+        let visible_for = req.visible_for.unwrap_or(0);
+        if visible_for != 0 && (!req.view_once || !super::view_once::valid_visible_for(visible_for)) {
+            return Err(CoreError::invalid("a visibility time is for view-once messages, from the offered choices"));
         }
+        let mentions = if once_text { vec![] } else { mentions };
+        Ok((text, mentions, contacts, visible_for))
+    }
+
+    /// Sends a message under the id `id`. `prepared`: attachments already stored for this id (a
+    /// scheduled message, engine/scheduled.rs), used instead of `req.attachments`.
+    pub(super) async fn send_message_as(
+        self: &Rc<Self>,
+        req: SendMessageRequest,
+        id: String,
+        prepared: Option<Vec<StoredAttachment>>,
+    ) -> Result<Message> {
+        let conv = self.conversation_row(&req.conversation_id)?;
+        self.check_can_send(&conv)?;
+        let kinds: Vec<String> = match &prepared {
+            Some(p) => p.iter().map(|a| a.kind.clone()).collect(),
+            None => req.attachments.iter().map(|a| a.kind.clone()).collect(),
+        };
+        let (text, mentions, contacts, visible_for) = self.check_send_request(&conv, &req, &kinds)?;
+        // Replying to a message request accepts it.
+        self.accept_on_send(&conv.id)?;
+        let attachments = match prepared {
+            Some(p) => p,
+            None => {
+                let mut attachments = Vec::new();
+                for (i, a) in req.attachments.into_iter().enumerate() {
+                    attachments.push(self.prepare_outgoing_attachment(&id, i, a).await?);
+                }
+                attachments
+            }
+        };
+        let mut private_quote = None;
         if let Some(r) = &req.reply_to {
-            if !self.message_row(r)?.map(|m| m.conversation_id == conv.id).unwrap_or(false) {
+            let Some(quoted) = self.message_row(r)? else {
                 return Err(CoreError::invalid("quoted message not found"));
+            };
+            if quoted.view_once != 0 {
+                return Err(CoreError::invalid("a view-once message cannot be quoted"));
+            }
+            // A message of a group, answered in the direct chat with its author
+            // (engine/private_replies.rs).
+            if quoted.conversation_id != conv.id {
+                private_quote = Some(self.private_quote_for_send(conv.peer_account_id.as_deref(), &quoted)?);
             }
         }
         let session_id = self.session_for_send(&conv.id, req.session_id.as_deref())?;
@@ -751,10 +921,13 @@ impl Inner {
             assistant_meta: None,
             session_id,
         })?;
+        if let Some(pq) = &private_quote {
+            self.store_private_quote(&id, pq)?;
+        }
         // The user wrote here themself: our assistant steps back (engine/assistant).
         self.assistant_on_human_outgoing(&conv.id);
         if req.view_once {
-            self.mark_view_once(&id)?;
+            self.mark_view_once(&id, visible_for)?;
         }
         self.db.borrow().conn.execute("UPDATE conversations SET draft = NULL WHERE id = ?1", [&conv.id])?;
         self.enqueue(&Job::Message { message_id: id.clone() })?;
@@ -768,23 +941,46 @@ impl Inner {
         if row.deleted {
             return Ok(None);
         }
+        // A view-once text goes in `once_text`, with a notice for older apps in `body`
+        // (engine/view_once.rs). Once sent its text is erased here: nothing left to send again.
+        let once_text = row.view_once != 0 && row.attachments.is_empty();
+        if once_text && row.body.is_none() {
+            return Ok(None);
+        }
+        // A live location (engine/live_location.rs): its first position with `live_location`,
+        // a note for older apps in `body`. Ended without a position before it went: nothing.
+        let live = self.live_row(id).filter(|r| !r.pending);
+        if live.as_ref().is_some_and(|_| row.location.is_none()) {
+            return Ok(None);
+        }
         let pointers = self.upload_message_attachments(id).await?;
         Ok(Some((
             row.conversation_id.clone(),
             DataMessage {
                 id: row.id.clone(),
-                body: row.body.clone(),
+                body: if once_text {
+                    Some(super::view_once::ONCE_TEXT_NOTICE.to_string())
+                } else if live.is_some() {
+                    Some(super::live_location::LIVE_NOTICE.to_string())
+                } else {
+                    row.body.clone()
+                },
+                live_location: live.map(|r| crate::content::LiveLocation { until: r.state.until, accuracy: r.accuracy }),
+                once_text: if once_text { row.body.clone() } else { None },
                 attachments: pointers,
                 location: row.location.clone(),
                 contacts: row.contacts.clone(),
-                mentions: row.mentions.clone(),
+                mentions: if once_text { vec![] } else { row.mentions.clone() },
                 quote: row.reply_to_id.clone(),
+                private_quote: self.private_quote_of(&row.id),
                 expire_timer: row.expires_in,
                 forwarded: row.forwarded,
-                view_once: row.view_once != 0,
+                view_once: row.view_once != 0 && !once_text,
+                visible_for: if row.view_once != 0 { row.visible_for } else { 0 },
                 assistant: row.assistant.clone(),
                 wants_human: row.wants_human,
                 prompt: self.prompt_of(&row.id),
+                poll: self.poll_of(&row.id),
                 session: self.session_ref_of(&row),
                 sent_at: row.sent_at,
                 ..Default::default()
@@ -822,6 +1018,9 @@ impl Inner {
         if self.prompt_of(id).is_some() {
             return Err(CoreError::invalid("a request cannot be edited: cancel it and send another"));
         }
+        if self.poll_of(id).is_some() {
+            return Err(CoreError::invalid("a poll cannot be edited"));
+        }
         if text.is_empty() || text.chars().count() > MAX_TEXT {
             return Err(CoreError::invalid("invalid text"));
         }
@@ -831,6 +1030,7 @@ impl Inner {
         if self.edit_count(id)? >= super::edits::MAX_EDITS {
             return Err(CoreError::invalid("this message cannot be edited again"));
         }
+        self.require_conversation_not_ended(&row.conversation_id)?;
         let now = now_ms();
         let mentions_json = (!mentions.is_empty()).then(|| serde_json::to_string(&mentions)).transpose()?;
         self.apply_edit(id, text, mentions_json, now)?;
@@ -846,15 +1046,29 @@ impl Inner {
     pub fn delete_message(&self, id: &str, for_everyone: bool) -> Result<()> {
         let row = self.require_message(id)?;
         if !for_everyone {
-            return self.delete_message_local(id);
+            return self.delete_message_for_me(id);
         }
-        if !row.outgoing || row.kind == "system" {
-            return Err(CoreError::invalid("only your own messages can be deleted for everyone"));
+        if row.kind == "system" || row.deleted {
+            return Err(CoreError::invalid("this message cannot be deleted for everyone"));
         }
-        if now_ms() - row.sent_at > DELETE_WINDOW_MS {
-            return Err(CoreError::invalid("this message is too old to be deleted for everyone"));
+        // An ended group stays as it was for everyone; "delete for me" is still there.
+        self.require_conversation_not_ended(&row.conversation_id)?;
+        // Group admins delete anyone's message, at any time (engine/receive.rs checks the same
+        // on every member's device against its attested member list).
+        let me = self.me()?;
+        let own = row.outgoing && now_ms() - row.sent_at <= DELETE_WINDOW_MS;
+        let by_admin = !own && self.admin_may_delete(&row.conversation_id, &me, id)?;
+        if !own && !by_admin {
+            return Err(CoreError::invalid(if row.outgoing {
+                "this message is too old to be deleted for everyone"
+            } else {
+                "only your own messages can be deleted for everyone"
+            }));
         }
         self.mark_deleted_for_everyone(id)?;
+        if by_admin && !row.outgoing {
+            self.set_deleted_by(id, &me)?;
+        }
         let mut dm = self.modification(&row.conversation_id);
         dm.delete = Some(id.to_string());
         self.enqueue(&Job::Data { conversation_id: row.conversation_id.clone(), data: dm })?;
@@ -873,6 +1087,7 @@ impl Inner {
         if emoji.as_deref().is_some_and(|e| !crate::sanitize::is_single_emoji(e)) {
             return Err(CoreError::invalid("invalid reaction"));
         }
+        self.require_conversation_not_ended(&row.conversation_id)?;
         let me = self.me()?;
         match &emoji {
             Some(e) => self.db.borrow().conn.execute(
@@ -922,6 +1137,10 @@ impl Inner {
                 if let Some(s) = &session_id {
                     self.announce_session_start(&conv.id, s, now)?;
                 }
+                // A live location is not forwarded (only a last position its sender left).
+                if self.live_without_kept_position(&r.id) {
+                    continue;
+                }
                 let id = new_id();
                 let attachments = r
                     .attachments
@@ -954,6 +1173,10 @@ impl Inner {
                     assistant_meta: None,
                     session_id: session_id.clone(),
                 })?;
+                // A poll is forwarded as a new poll: the same question and options, no votes.
+                if let Some(poll) = self.poll_of(&r.id) {
+                    self.store_poll(&id, &conv.id, &poll)?;
+                }
                 self.enqueue(&Job::Message { message_id: id.clone() })?;
                 self.emit_message(&id, false);
             }
@@ -966,6 +1189,13 @@ impl Inner {
     }
 
     pub fn mark_read(&self, conv_id: &str) -> Result<()> {
+        // Reading without receipts (engine/chat_alerts.rs): nothing is marked read and no
+        // receipt goes out. The disappearing timers of what is on screen start all the same:
+        // they are kept on this device, and without them a disappearing message could be read
+        // in this mode for as long as one likes.
+        if self.read_incognito(conv_id) {
+            return self.start_expiry_timers_unmarked(conv_id);
+        }
         // With sessions on (engine/sessions.rs), only the current session is read: the
         // others keep their unread messages until they are opened.
         if let Some(filter) = self.current_session_filter(conv_id)? {
@@ -1004,11 +1234,16 @@ impl Inner {
                 if self.is_blocked(&sender) {
                     continue;
                 }
-                for chunk in ids.chunks(200) {
-                    self.enqueue(&Job::Account {
-                        account_id: sender.clone(),
-                        content: Content::Receipt { kind: ReceiptKind::Read, ids: chunk.to_vec() },
-                    })?;
+                // A view-once message opened while reading without receipts
+                // (engine/view_once.rs): its "opened" receipt was held back, and goes now.
+                let (viewed, ids): (Vec<String>, Vec<String>) = ids.into_iter().partition(|id| self.view_once_opened_unread(id));
+                for (kind, ids) in [(ReceiptKind::Read, ids), (ReceiptKind::Viewed, viewed)] {
+                    for chunk in ids.chunks(200) {
+                        self.enqueue(&Job::Account {
+                            account_id: sender.clone(),
+                            content: Content::Receipt { kind, ids: chunk.to_vec() },
+                        })?;
+                    }
                 }
             }
         }
@@ -1071,7 +1306,7 @@ impl Inner {
         let rows: Vec<MessageRow> = {
             let db = self.db.borrow();
             let mut st = db.conn.prepare(&format!(
-                "SELECT {MESSAGE_COLUMNS} FROM messages WHERE deleted = 0 AND body LIKE ?1 ESCAPE '\\'
+                "SELECT {MESSAGE_COLUMNS} FROM messages WHERE deleted = 0 AND view_once = 0 AND body LIKE ?1 ESCAPE '\\'
                  AND (?2 IS NULL OR conversation_id = ?2) ORDER BY sent_at DESC LIMIT ?3"
             ))?;
             let rows = st.query_map(params![pattern, conv_id, limit], message_from_row)?;
@@ -1116,6 +1351,11 @@ impl Inner {
                 .and_then(|mut st| st.query_map([now], |r| r.get(0))?.collect())
                 .unwrap_or_default();
             let purged = !expired.is_empty();
+            if purged || super::polls::pending_purge_due(now) {
+                if let Err(e) = self.purge_pending_polls() {
+                    log::warn!("polls: {e}");
+                }
+            }
             // Errors are logged per message.
             let _ = self.delete_messages_local(&expired);
             if purged {
@@ -1126,6 +1366,8 @@ impl Inner {
                     log::warn!("wal checkpoint after expiry: {e}");
                 }
             }
+            // Live locations end at their time (engine/live_location.rs).
+            let next_live = self.expire_live_locations();
             let next_mark = self.expire_marks();
             let next: Option<i64> = self
                 .db
@@ -1137,10 +1379,14 @@ impl Inner {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
+            let next = match (next, next_live) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             let next = Some(next.map_or(retention_due, |t| t.min(retention_due)));
             let wait = next.map(|t| (t - now_ms()).clamp(200, 30_000)).unwrap_or(30_000);
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(wait as u64)) => {}
+                _ = crate::platform::rt::sleep(Duration::from_millis(wait as u64)) => {}
                 _ = self.expiry_notify.notified() => {}
             }
         }
@@ -1189,6 +1435,9 @@ impl Inner {
             )?;
             if left {
                 return Err(CoreError::new(ErrorCode::Forbidden, "you are no longer a member of this group"));
+            }
+            if self.group_ended(g).is_some() {
+                return Err(CoreError::new(ErrorCode::Forbidden, "this group was ended"));
             }
             if only_admins && self.my_group_role(g)?.as_deref() != Some("admin") {
                 return Err(CoreError::new(ErrorCode::Forbidden, "only admins can send messages to this group"));

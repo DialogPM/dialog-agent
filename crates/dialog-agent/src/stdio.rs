@@ -6,7 +6,16 @@
 //! Answer:  `{"id": 1, "result": {"request_id": "…"}}` or `{"id": 1, "error": {"code": "…", "message": "…"}}`
 //! Event:   `{"event": "message", …}` (with `session_id`, `session_title`, `session_new`,
 //!          `attachments`), `{"event": "stop", …}`, `{"event": "answer", …}`,
-//!          `{"event": "signed_out"}`
+//!          `{"event": "signed_out"}`; with calls: `{"event": "call", …}`,
+//!          `{"event": "call_connected", "call_id"}`, `{"event": "call_audio", "call_id",
+//!          "pcm"}`, `{"event": "call_ended", "call_id", "reason"}`
+//!
+//! Calls (voice): `call_answer` `{call_id, sample_rate}`, `call_decline` `{call_id}`, `call`
+//! `{to, sample_rate}`, `call_audio` `{call_id, pcm}`, `call_clear`, `call_queued`,
+//! `call_hang_up`. Sound is 16-bit little-endian mono samples at the call's sample rate, in
+//! base64: every `call_audio` event carries about 20 ms of the other side's voice, and a
+//! `call_audio` call queues sound of any length to be played to them. A call exists for the
+//! other methods once `call_answer` (or `call`) has returned.
 //!
 //! Calls run concurrently (a `wait` does not hold up the calls after it); answers carry the
 //! id of their call.
@@ -20,12 +29,24 @@ use tokio::sync::mpsc;
 
 use crate::{Agent, Error, Request, Result};
 
+#[cfg(feature = "calls")]
+use base64::Engine as _;
+#[cfg(feature = "calls")]
+const BASE64: base64::engine::general_purpose::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
 fn text_param(p: &Value, name: &str) -> Result<String> {
     p[name].as_str().map(String::from).ok_or_else(|| Error::new("invalid_input", format!("`{name}` is required")))
 }
 
 /// One call. `close` is handled by the loop.
 pub async fn call(agent: &Agent, method: &str, p: &Value) -> Result<Value> {
+    call_with(agent, method, p, None).await
+}
+
+/// [`call`], with where the sound of an answered voice call goes (`call_audio` events).
+async fn call_with(agent: &Agent, method: &str, p: &Value, events: Option<&mpsc::UnboundedSender<Value>>) -> Result<Value> {
+    #[cfg(not(feature = "calls"))]
+    let _ = events;
     let done = |v: Result<crate::Outcome>| v.map(|o| serde_json::to_value(o).unwrap_or(Value::Null));
     match method {
         "me" => Ok(serde_json::to_value(agent.me().await?).unwrap_or(Value::Null)),
@@ -70,6 +91,48 @@ pub async fn call(agent: &Agent, method: &str, p: &Value) -> Result<Value> {
         }
         "outcome" => done(agent.outcome(&text_param(p, "request_id")?).await),
         "cancel" => done(agent.cancel(&text_param(p, "request_id")?).await),
+        #[cfg(feature = "calls")]
+        "call_answer" | "call" => {
+            let options: crate::CallOptions = serde_json::from_value(json!({ "sample_rate": p.get("sample_rate").filter(|r| !r.is_null()).cloned().unwrap_or(json!(16000)) }))
+                .map_err(|e| Error::new("invalid_input", format!("`sample_rate`: {e}")))?;
+            let started = if method == "call" { agent.call(&text_param(p, "to")?, options).await? } else { agent.answer(&text_param(p, "call_id")?, options).await? };
+            let reply = json!({ "call_id": started.call_id(), "sample_rate": started.sample_rate() });
+            if let Some(out) = events {
+                let out = out.clone();
+                tokio::spawn(async move {
+                    while let Some(frame) = started.recv().await {
+                        let bytes: Vec<u8> = frame.iter().flat_map(|s| s.to_le_bytes()).collect();
+                        if out.send(json!({ "event": "call_audio", "call_id": started.call_id(), "pcm": BASE64.encode(bytes) })).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            Ok(reply)
+        }
+        #[cfg(feature = "calls")]
+        "call_decline" => {
+            agent.decline(&text_param(p, "call_id")?).await?;
+            Ok(Value::Null)
+        }
+        #[cfg(feature = "calls")]
+        "call_audio" | "call_clear" | "call_queued" | "call_hang_up" => {
+            let active = agent.active_call(&text_param(p, "call_id")?).ok_or_else(|| Error::new("not_found", "no such call in progress"))?;
+            match method {
+                "call_audio" => {
+                    let raw = BASE64.decode(text_param(p, "pcm")?).map_err(|_| Error::new("invalid_input", "`pcm` is base64"))?;
+                    if raw.len() % 2 != 0 {
+                        return Err(Error::new("invalid_input", "`pcm` is 16-bit samples: an even number of bytes"));
+                    }
+                    let pcm: Vec<i16> = raw.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+                    active.send(&pcm);
+                }
+                "call_clear" => active.clear(),
+                "call_hang_up" => active.hang_up().await,
+                _ => {}
+            }
+            Ok(json!({ "queued_ms": active.queued_ms() }))
+        }
         "rpc" => agent.rpc(&text_param(p, "command")?, p["params"].clone()).await,
         _ => Err(Error::new("invalid_input", format!("unknown method {method}"))),
     }
@@ -127,7 +190,7 @@ where
         }
         let (agent, out) = (agent.clone(), out_tx.clone());
         tokio::spawn(async move {
-            let answer = match call(&agent, &method, &req["params"]).await {
+            let answer = match call_with(&agent, &method, &req["params"], Some(&out)).await {
                 Ok(result) => json!({ "id": id, "result": result }),
                 Err(error) => json!({ "id": id, "error": error }),
             };

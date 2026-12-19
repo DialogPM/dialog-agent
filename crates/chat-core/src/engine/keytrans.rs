@@ -38,6 +38,7 @@ const MONITOR: &str = "kt_monitor";
 const ALERTS: &str = "kt_alerts";
 const SELF_STATUS: &str = "kt_self";
 const GOSSIP_SEEN: &str = "kt_gossip_seen";
+const GOSSIP_UNPROVEN: &str = "kt_gossip_unproven";
 
 const TICK: Duration = Duration::from_secs(60);
 /// Head refresh + self-check interval.
@@ -49,6 +50,11 @@ const MAX_PAGES: usize = 50;
 const SWEEP_BATCH: usize = 20;
 const MAX_ALERTS: usize = 50;
 const MAX_SEEN: usize = 64;
+/// A contact's head the server would not prove consistent with ours counts as a split view
+/// after this many failed requests, the last one at least this long after the first. One
+/// failure, or a few in the same minute, is a network or a server having a bad moment.
+const UNPROVEN_MAX: u32 = 3;
+const UNPROVEN_SPAN_MS: i64 = 10 * 60 * 1000;
 
 pub const VERIFIED: &str = "verified";
 pub const PENDING: &str = "pending";
@@ -144,6 +150,38 @@ struct ConsistencyResp {
 #[derive(Deserialize)]
 struct EntriesResp {
     entries: Vec<Entry>,
+}
+
+/// Consistency requests for one contact's heads that got no answer (network errors and the
+/// server's refusals alike: the server chooses which one we see).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct Unproven {
+    from: String,
+    count: u32,
+    first_at: i64,
+}
+
+/// Notes one more unanswered consistency request for a head gossiped by `from`. True when the
+/// bound is reached: the server keeps failing to show that this contact's view of the log
+/// and ours are one log, which is what it would do after showing us two.
+fn note_unproven(list: &mut Vec<Unproven>, from: &str, now: i64) -> bool {
+    let i = match list.iter().position(|u| u.from == from) {
+        Some(i) => i,
+        None => {
+            if list.len() >= MAX_SEEN {
+                list.remove(0);
+            }
+            list.push(Unproven { from: from.to_string(), count: 0, first_at: now });
+            list.len() - 1
+        }
+    };
+    let u = &mut list[i];
+    u.count = u.count.saturating_add(1);
+    if u.count >= UNPROVEN_MAX && now - u.first_at >= UNPROVEN_SPAN_MS {
+        list.remove(i);
+        return true;
+    }
+    false
 }
 
 fn contact_key(account_id: &str) -> String {
@@ -259,7 +297,18 @@ impl Inner {
     }
 
     /// Fetches and verifies the latest head.
+    ///
+    /// The server's consistency proof starts at the head we had when we asked, and `kt_accept`
+    /// checks it against the head we have when the answer arrives. `kt_lock` keeps the two the
+    /// same: without it, a contact's gossiped head (or another answer) stored in between made an
+    /// honest proof look like a fork.
     pub async fn kt_update_head(&self) -> Result<TreeHead> {
+        let _kt = self.kt_lock.lock().await;
+        self.kt_update_head_locked().await
+    }
+
+    /// `kt_update_head` for a caller that holds `kt_lock`.
+    async fn kt_update_head_locked(&self) -> Result<TreeHead> {
         let r: HeadResp = self.kt_get(&format!("/v1/kt/head?since={}", self.kt_since())).await?;
         self.kt_accept(&r.head, r.consistency.as_deref())
     }
@@ -268,9 +317,13 @@ impl Inner {
     /// Outer error: network, not in the log, or a bad head (already alerted); inner error: the
     /// entry itself does not verify (left to the caller).
     async fn kt_fetch_entry(&self, account_id: &str, identity_key: Option<&[u8]>) -> Result<std::result::Result<Entry, Failure>> {
-        let r: ProofResp = self.kt_get(&format!("/v1/kt/proof/{account_id}?since={}", self.kt_since())).await?;
+        let r: ProofResp = {
+            let _kt = self.kt_lock.lock().await; // as in `kt_update_head`
+            let r: ProofResp = self.kt_get(&format!("/v1/kt/proof/{account_id}?since={}", self.kt_since())).await?;
+            self.kt_accept(&r.head, r.consistency.as_deref())?;
+            r
+        };
         let head = r.head.clone();
-        self.kt_accept(&r.head, r.consistency.as_deref())?;
         let Some(inclusion) = kt::hashes_b64(&r.inclusion) else { return Ok(Err(Failure::BadProof)) };
         Ok(kt::check_entry(&head, &r.entry, &inclusion, account_id, identity_key).map(|_| r.entry))
     }
@@ -355,8 +408,60 @@ impl Inner {
         }
     }
 
+    /// Whether two heads signed by the server are views of one append-only log: the same head,
+    /// or the server proves that the larger extends the smaller. `false` also when the server
+    /// cannot be asked.
+    async fn kt_same_log(&self, key: &[u8; 32], a: &TreeHead, b: &TreeHead) -> bool {
+        if !a.verify(key) || !b.verify(key) {
+            return false;
+        }
+        match kt::compare_gossip(a, b) {
+            Ok(Gossip::NeedProof(first, second)) => {
+                match self.kt_get::<ConsistencyResp>(&format!("/v1/kt/consistency?first={first}&second={second}")).await {
+                    Ok(r) => kt::hashes_b64(&r.proof).is_some_and(|p| kt::finish_gossip(a, b, &p).is_ok()),
+                    Err(_) => false,
+                }
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Looks again at the stored "fork" and "split_view" alerts. Each keeps the two signed heads
+    /// that could not be reconciled when it was raised. Before `kt_lock` existed, an honest
+    /// answer judged against a head stored while it was on its way raised such an alert. When the
+    /// server now proves that the larger head extends the smaller one, the two are views of one
+    /// append-only log and there was no fork: the alert is removed. A real fork stays, since no
+    /// consistency proof exists between two heads that diverge.
+    async fn kt_recheck_alerts(&self) {
+        let Some(key) = self.kt_key() else { return };
+        let mut cleared: Vec<(String, i64)> = Vec::new();
+        for a in self.kt_alerts() {
+            if a.kind != "fork" && a.kind != "split_view" {
+                continue;
+            }
+            let Some(ev) = &a.evidence else { continue };
+            let (Ok(x), Ok(y)) = (serde_json::from_value::<TreeHead>(ev["ours"].clone()), serde_json::from_value::<TreeHead>(ev["theirs"].clone())) else {
+                continue;
+            };
+            if self.kt_same_log(&key, &x, &y).await {
+                log::info!("key transparency: the {} alert of {} was a false alarm (the two heads are consistent), removing it", a.kind, a.at);
+                cleared.push((a.kind.clone(), a.at));
+            }
+        }
+        if cleared.is_empty() {
+            return;
+        }
+        // Read again: an alert may have been raised while we were asking.
+        let mut alerts = self.kt_alerts();
+        alerts.retain(|a| !cleared.iter().any(|(kind, at)| *kind == a.kind && *at == a.at));
+        let _ = self.db.borrow().kv_set_json(ALERTS, &alerts);
+        self.emit("kt_alerts", &alerts);
+    }
+
     /// Self-check: our entry holds our key, and no entry of the log holds another key for us.
     async fn kt_monitor(&self) -> Result<()> {
+        self.kt_recheck_alerts().await;
         let s = self.session()?;
         let me = s.account.account_id.clone();
         let mine = s.keys.identity.identity_key().serialize().to_vec();
@@ -454,19 +559,30 @@ impl Inner {
     /// A contact's message carried their latest head: compare views of the log.
     pub(super) fn kt_on_gossip(self: &Rc<Self>, from: &str, head: TreeHead) {
         let (me, from) = (self.clone(), from.to_string());
-        tokio::task::spawn_local(async move {
+        crate::platform::rt::spawn_local(async move {
             if let Err(e) = me.kt_gossip(&from, head).await {
                 log::warn!("key transparency gossip from {from}: {e}");
             }
         });
     }
 
-    async fn kt_gossip(&self, from: &str, theirs: TreeHead) -> Result<()> {
+    /// Compares a head a contact sent us with ours (public for the integration tests).
+    pub async fn kt_gossip(&self, from: &str, theirs: TreeHead) -> Result<()> {
         let Some(key) = self.kt_key() else { return Ok(()) };
         if !theirs.verify(&key) {
-            log::warn!("ignoring a tree head from {from} not signed by our server");
-            return Ok(());
+            // Someone we do not know can send anything; from a contact, a head the key we
+            // pinned did not sign means the server gave one of us another log key, and with
+            // it another log. Gossip exists to find exactly that.
+            if !self.trusts_account(from) {
+                log::warn!("ignoring a tree head from {from} not signed by our server");
+                return Ok(());
+            }
+            let detail = "a contact's key transparency tree head is not signed by the log key this device pinned";
+            self.kt_alert("split_view", Some(from), detail, Some(json!({ "ours": self.kt_head(), "theirs": theirs, "gossiped_by": from })));
+            return Err(CoreError::new(ErrorCode::Forbidden, detail));
         }
+        // Our head must not change between comparing it with theirs and storing theirs.
+        let _kt = self.kt_lock.lock().await;
         let tag = format!("{}:{}", theirs.tree_size, theirs.root_hash);
         let mut seen: Vec<String> = self.db.borrow().kv_get_json(GOSSIP_SEEN)?.unwrap_or_default();
         if seen.contains(&tag) {
@@ -474,7 +590,7 @@ impl Inner {
         }
         let ours = match self.kt_head() {
             Some(h) => h,
-            None => self.kt_update_head().await?,
+            None => self.kt_update_head_locked().await?,
         };
         let outcome = match kt::compare_gossip(&ours, &theirs) {
             Ok(Gossip::NeedProof(first, second)) => {
@@ -485,11 +601,29 @@ impl Inner {
                     },
                     // The server signed a head of this size and now cannot prove it.
                     Err(e) if e.code == ErrorCode::InvalidInput => Err(Failure::Fork { ours: ours.clone(), theirs: theirs.clone() }),
-                    Err(e) => return Err(e),
+                    // Any other failure may be passing. It must not stay one for good: a
+                    // server that showed two logs would answer every such request this way.
+                    Err(e) => {
+                        let mut unproven: Vec<Unproven> = self.db.borrow().kv_get_json(GOSSIP_UNPROVEN)?.unwrap_or_default();
+                        let fork = note_unproven(&mut unproven, from, now_ms());
+                        self.db.borrow().kv_set_json(GOSSIP_UNPROVEN, &unproven)?;
+                        if !fork {
+                            return Err(e);
+                        }
+                        Err(Failure::Fork { ours: ours.clone(), theirs: theirs.clone() })
+                    }
                 }
             }
             other => other,
         };
+        if outcome.is_ok() {
+            // The two views are one log: earlier failures with this contact were passing.
+            let mut unproven: Vec<Unproven> = self.db.borrow().kv_get_json(GOSSIP_UNPROVEN)?.unwrap_or_default();
+            if unproven.iter().any(|u| u.from == from) {
+                unproven.retain(|u| u.from != from);
+                self.db.borrow().kv_set_json(GOSSIP_UNPROVEN, &unproven)?;
+            }
+        }
         match outcome {
             Ok(Gossip::Newer) => {
                 // Proven to extend ours: it is now our latest head.
@@ -517,7 +651,7 @@ impl Inner {
                 Err(e) if e.code == ErrorCode::Forbidden => return,
                 Err(e) => log::debug!("key transparency setup: {e}"),
             }
-            tokio::time::sleep(TICK).await;
+            crate::platform::rt::sleep(TICK).await;
         }
         let mut last_full = 0;
         loop {
@@ -528,7 +662,7 @@ impl Inner {
                 }
             }
             self.kt_sweep().await;
-            tokio::time::sleep(TICK).await;
+            crate::platform::rt::sleep(TICK).await;
         }
     }
 
@@ -586,5 +720,83 @@ impl Inner {
         self.db.borrow().kv_delete(ALERTS)?;
         self.emit("kt_alerts", &Vec::<KtAlert>::new());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::engine::{Core, CoreConfig, EventSink};
+
+    struct NoEvents;
+    impl EventSink for NoEvents {
+        fn emit(&self, _: &str, _: Value) {}
+    }
+
+    /// A consistency request that keeps failing for one contact's heads ends as a split view;
+    /// a failure now and then, or several at once, does not.
+    #[test]
+    fn unanswered_consistency_requests_are_bounded() {
+        let mut list = Vec::new();
+        let t = 1_000_000;
+        // A burst (messages arriving together while the network is down) is not enough.
+        for k in 0..10 {
+            assert!(!note_unproven(&mut list, "a", t + k));
+        }
+        // Nor is another contact's count.
+        assert!(!note_unproven(&mut list, "b", t + UNPROVEN_SPAN_MS));
+        // Still failing later: the bound is reached, and counting starts again.
+        assert!(note_unproven(&mut list, "a", t + UNPROVEN_SPAN_MS));
+        assert_eq!(list, vec![Unproven { from: "b".into(), count: 1, first_at: t + UNPROVEN_SPAN_MS }]);
+        // Spread out, but fewer than the bound.
+        let mut list = Vec::new();
+        assert!(!note_unproven(&mut list, "a", t));
+        assert!(!note_unproven(&mut list, "a", t + UNPROVEN_SPAN_MS));
+        assert!(note_unproven(&mut list, "a", t + UNPROVEN_SPAN_MS + 1));
+        // The list stays small.
+        let mut list = Vec::new();
+        for k in 0..(MAX_SEEN as i64 + 10) {
+            note_unproven(&mut list, &format!("c{k}"), t + k);
+        }
+        assert_eq!(list.len(), MAX_SEEN);
+    }
+
+    /// A contact's head signed by another log key raises the split view alert; the same from
+    /// someone we do not know is ignored.
+    #[tokio::test]
+    async fn a_head_under_another_log_key_is_a_split_view() {
+        const CONTACT: &str = "11111111-2222-4333-8444-555555555555";
+        const STRANGER: &str = "22222222-2222-4333-8444-555555555555";
+        let dir = tempfile::tempdir().unwrap();
+        let c = Core::start(CoreConfig {
+            data_dir: dir.path().to_path_buf(),
+            db_key: [6u8; 32],
+            default_server_url: String::new(),
+            platform: "test".into(),
+            events: Arc::new(NoEvents),
+        })
+        .unwrap();
+        c.run(|i| async move {
+            i.db.borrow().kv_set_json(KEY, &b64([7u8; 32]))?;
+            i.db.borrow().conn.execute("INSERT INTO contacts (account_id, number, is_contact, updated_at) VALUES (?1, '1234567812345678', 1, 0)", [CONTACT])?;
+            let head = TreeHead { tree_size: 9, root_hash: b64([1u8; 32]), timestamp: 1, signature: b64([2u8; 64]) };
+            assert!(i.kt_gossip(STRANGER, head.clone()).await.is_ok());
+            assert!(i.kt_alerts().is_empty());
+            let e = i.kt_gossip(CONTACT, head.clone()).await.unwrap_err();
+            assert_eq!(e.code, ErrorCode::Forbidden);
+            let alerts = i.kt_alerts();
+            assert_eq!(alerts.len(), 1);
+            assert_eq!(alerts[0].kind, "split_view");
+            assert_eq!(alerts[0].account_id.as_deref(), Some(CONTACT));
+            assert_eq!(alerts[0].evidence.as_ref().unwrap()["theirs"]["tree_size"], 9);
+            // Once a day for one contact, not once a message.
+            assert!(i.kt_gossip(CONTACT, head).await.is_err());
+            assert_eq!(i.kt_alerts().len(), 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 }

@@ -7,6 +7,18 @@
 //!   (iceTransportPolicy "relay"), so no peer learns our IP address. The core reports it to the
 //!   UIs as `relay` on call events and also drops any non-relay candidate we would send, in
 //!   ICE signals and inside the SDP (defense in depth: with the relay policy WebRTC gathers none).
+//!   It is the user's own choice and does not depend on the server.
+//! * `relay_strangers` (read only, default off) is not ours but the server's: the operator's
+//!   `calls_relay_strangers` setting, announced in `/v1/info` and read each time the connection
+//!   comes up. While it is on, calls with anyone who is not our contact are relayed the same
+//!   way (`relays_stranger`, used by engine/calls.rs and engine/group_calls.rs), so a stranger
+//!   never learns our IP address. A server that does not say (an older one) means off: such
+//!   calls then connect like any other. Relaying costs the operator's relay bandwidth, which
+//!   is why it is theirs to turn on.
+//! * `low_data` (default `mobile`): "use less data for calls". `always` caps every call low
+//!   (about 300 kbps per peer), `mobile` only while a phone is on mobile data, `never` keeps the
+//!   normal caps. The UIs apply it to the senders (bitrate caps); desktop and web have no mobile
+//!   data, so for them `mobile` means the normal caps.
 //!
 //! Like do not disturb (engine/dnd.rs), the settings reach our other devices through the vault
 //! settings record (engine/vault.rs); the newest change wins.
@@ -18,6 +30,23 @@ use crate::error::Result;
 use crate::util::now_ms;
 
 const KV_KEY: &str = "call_settings";
+/// The server's `calls_relay_strangers` as last read from `/v1/info` (bool; absent = off).
+const RELAY_STRANGERS_KEY: &str = "calls_relay_strangers";
+
+/// "Use less data for calls".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LowData {
+    /// Every call is capped low.
+    Always,
+    /// Always the normal caps.
+    Never,
+    /// Low only on mobile data (a phone not on Wi-Fi); the normal caps on Wi-Fi. Also what an
+    /// unknown value (from a newer device) reads as.
+    #[default]
+    #[serde(other)]
+    Mobile,
+}
 
 /// Stored setting (also the vault copy).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -26,6 +55,8 @@ pub struct CallSettingsRecord {
     pub allow_calls: bool,
     #[serde(default)]
     pub relay_only: bool,
+    #[serde(default)]
+    pub low_data: LowData,
     /// When it was changed (ms), to keep the newest change across devices; 0 = never set.
     #[serde(default)]
     pub updated_at: i64,
@@ -37,7 +68,7 @@ fn default_true() -> bool {
 
 impl Default for CallSettingsRecord {
     fn default() -> Self {
-        CallSettingsRecord { allow_calls: true, relay_only: false, updated_at: 0 }
+        CallSettingsRecord { allow_calls: true, relay_only: false, low_data: LowData::Mobile, updated_at: 0 }
     }
 }
 
@@ -46,6 +77,11 @@ impl Default for CallSettingsRecord {
 pub struct CallSettings {
     pub allow_calls: bool,
     pub relay_only: bool,
+    pub low_data: LowData,
+    /// The server's setting, not ours (`set_call_settings` cannot change it): calls with people
+    /// who are not our contacts go through the relay only. The UIs use it for the calls they
+    /// place; for the others the call events say `relay`.
+    pub relay_strangers: bool,
 }
 
 /// `set_call_settings`: absent fields stay as they are.
@@ -53,13 +89,9 @@ pub struct CallSettings {
 pub struct CallSettingsPatch {
     pub allow_calls: Option<bool>,
     pub relay_only: Option<bool>,
+    pub low_data: Option<LowData>,
 }
 
-impl From<CallSettingsRecord> for CallSettings {
-    fn from(r: CallSettingsRecord) -> Self {
-        CallSettings { allow_calls: r.allow_calls, relay_only: r.relay_only }
-    }
-}
 
 impl Inner {
     pub(super) fn call_settings_record(&self) -> CallSettingsRecord {
@@ -67,7 +99,11 @@ impl Inner {
     }
 
     pub fn get_call_settings(&self) -> CallSettings {
-        self.call_settings_record().into()
+        self.call_settings_of(self.call_settings_record())
+    }
+
+    fn call_settings_of(&self, r: CallSettingsRecord) -> CallSettings {
+        CallSettings { allow_calls: r.allow_calls, relay_only: r.relay_only, low_data: r.low_data, relay_strangers: self.relay_strangers() }
     }
 
     /// Calls may ring here and be placed from here.
@@ -80,16 +116,47 @@ impl Inner {
         self.call_settings_record().relay_only
     }
 
+    /// The server relays the calls with people who are not contacts (its `calls_relay_strangers`
+    /// setting, as last read; off when it never said, or when it cannot be read).
+    pub fn relay_strangers(&self) -> bool {
+        self.db.borrow().kv_get_json(RELAY_STRANGERS_KEY).ok().flatten().unwrap_or(false)
+    }
+
+    /// Whether a call with `account_id` must go through the TURN relay only because they are a
+    /// stranger: the server's setting is on and the account is neither a contact nor ourselves.
+    /// Our own relay-only setting ([`Inner::relay_only`]) is separate and checked beside it.
+    pub(super) fn relays_stranger(&self, account_id: &str) -> bool {
+        self.relay_strangers() && !self.is_contact(account_id) && !self.session().is_ok_and(|s| s.account.account_id == account_id)
+    }
+
+    /// Remembers what the server says about relaying the calls with strangers, and tells the
+    /// UIs when it changed.
+    pub(super) fn note_relay_strangers(&self, on: bool) -> Result<()> {
+        if self.relay_strangers() == on {
+            return Ok(());
+        }
+        self.db.borrow().kv_set_json(RELAY_STRANGERS_KEY, &on)?;
+        self.emit("call_settings_changed", &self.get_call_settings());
+        Ok(())
+    }
+
+    /// Reads the setting from the server (`/v1/info`), each time the connection comes up.
+    pub(super) async fn refresh_relay_strangers(&self) -> Result<()> {
+        let info = self.session()?.api.info().await?;
+        self.note_relay_strangers(info.calls_relay_strangers)
+    }
+
     pub async fn set_call_settings(&self, patch: CallSettingsPatch) -> Result<CallSettings> {
         let cur = self.call_settings_record();
         let r = CallSettingsRecord {
             allow_calls: patch.allow_calls.unwrap_or(cur.allow_calls),
             relay_only: patch.relay_only.unwrap_or(cur.relay_only),
+            low_data: patch.low_data.unwrap_or(cur.low_data),
             updated_at: now_ms().max(cur.updated_at + 1),
         };
         self.db.borrow().kv_set_json(KV_KEY, &r)?;
         self.vault_put_settings().await;
-        let state = CallSettings::from(r);
+        let state = self.call_settings_of(r);
         self.emit("call_settings_changed", &state);
         Ok(state)
     }
@@ -129,7 +196,13 @@ mod tests {
         assert!(d.allow_calls && !d.relay_only && d.updated_at == 0);
         // Missing fields (a record from a future or partial writer) keep the safe defaults.
         let r: CallSettingsRecord = serde_json::from_str(r#"{"updated_at":5}"#).unwrap();
-        assert_eq!(r, CallSettingsRecord { allow_calls: true, relay_only: false, updated_at: 5 });
+        assert_eq!(r, CallSettingsRecord { allow_calls: true, relay_only: false, low_data: LowData::Mobile, updated_at: 5 });
+        // An unknown "less data" value (a newer device) reads as the default, not as an error.
+        let r: CallSettingsRecord = serde_json::from_str(r#"{"low_data":"sometimes","relay_only":true}"#).unwrap();
+        assert_eq!((r.low_data, r.relay_only), (LowData::Mobile, true));
+        let r: CallSettingsRecord = serde_json::from_str(r#"{"low_data":"always"}"#).unwrap();
+        assert_eq!(r.low_data, LowData::Always);
+        assert_eq!(serde_json::to_value(LowData::Never).unwrap(), "never");
     }
 
     #[tokio::test]
@@ -145,23 +218,27 @@ mod tests {
         })
         .unwrap();
         core.run(|i| async move {
-            assert_eq!(i.get_call_settings(), CallSettings { allow_calls: true, relay_only: false });
+            assert_eq!(i.get_call_settings(), CallSettings { allow_calls: true, relay_only: false, low_data: LowData::Mobile, relay_strangers: false });
             assert!(i.calls_allowed() && !i.relay_only());
 
-            let st = i.set_call_settings(CallSettingsPatch { allow_calls: Some(false), relay_only: None }).await?;
-            assert_eq!(st, CallSettings { allow_calls: false, relay_only: false });
-            let st = i.set_call_settings(CallSettingsPatch { allow_calls: None, relay_only: Some(true) }).await?;
-            assert_eq!(st, CallSettings { allow_calls: false, relay_only: true }, "a patch keeps the other field");
+            let st = i.set_call_settings(CallSettingsPatch { allow_calls: Some(false), ..Default::default() }).await?;
+            assert_eq!(st, CallSettings { allow_calls: false, relay_only: false, low_data: LowData::Mobile, relay_strangers: false });
+            let st = i.set_call_settings(CallSettingsPatch { relay_only: Some(true), ..Default::default() }).await?;
+            assert_eq!(st, CallSettings { allow_calls: false, relay_only: true, low_data: LowData::Mobile, relay_strangers: false }, "a patch keeps the other field");
+            let patch: CallSettingsPatch = serde_json::from_value(serde_json::json!({ "low_data": "always" })).unwrap();
+            let st = i.set_call_settings(patch).await?;
+            assert_eq!(st, CallSettings { allow_calls: false, relay_only: true, low_data: LowData::Always, relay_strangers: false });
             assert!(!i.calls_allowed() && i.relay_only());
 
             // An older change from another device loses; a newer one wins.
             let local = i.call_settings_record();
-            i.apply_synced_call_settings(CallSettingsRecord { allow_calls: true, relay_only: false, updated_at: local.updated_at - 1 })?;
+            i.apply_synced_call_settings(CallSettingsRecord { allow_calls: true, relay_only: false, low_data: LowData::Never, updated_at: local.updated_at - 1 })?;
             assert!(!i.calls_allowed());
-            i.apply_synced_call_settings(CallSettingsRecord { allow_calls: true, relay_only: false, updated_at: local.updated_at + 1 })?;
+            i.apply_synced_call_settings(CallSettingsRecord { allow_calls: true, relay_only: false, low_data: LowData::Never, updated_at: local.updated_at + 1 })?;
             assert!(i.calls_allowed() && !i.relay_only());
+            assert_eq!(i.get_call_settings().low_data, LowData::Never, "less data syncs too");
             // The same state again changes nothing visible.
-            i.apply_synced_call_settings(CallSettingsRecord { allow_calls: true, relay_only: false, updated_at: local.updated_at + 2 })?;
+            i.apply_synced_call_settings(CallSettingsRecord { allow_calls: true, relay_only: false, low_data: LowData::Never, updated_at: local.updated_at + 2 })?;
             i.set_call_settings(CallSettingsPatch::default()).await?;
             assert!(i.call_settings_record().updated_at > local.updated_at + 2, "a local change is always the newest");
             Ok(())
@@ -169,6 +246,76 @@ mod tests {
         .await
         .unwrap();
         let changes = events.0.lock().unwrap().iter().filter(|(e, _)| e == "call_settings_changed").count();
-        assert_eq!(changes, 4, "every set, and the synced change that changed something");
+        assert_eq!(changes, 5, "every set, and the synced change that changed something");
+    }
+
+    /// Calls with strangers are relayed only while the server says so; the user's own
+    /// relay-only setting does not depend on it.
+    #[tokio::test]
+    async fn relaying_strangers_follows_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(Events::default());
+        let core = Core::start(CoreConfig {
+            data_dir: dir.path().to_path_buf(),
+            db_key: [7u8; 32],
+            default_server_url: String::new(),
+            platform: "test".into(),
+            events: events.clone(),
+        })
+        .unwrap();
+        core.run(|i| async move {
+            {
+                let db = i.db.borrow();
+                db.conn.execute("INSERT INTO contacts (account_id, is_contact) VALUES ('friend', 1), ('known', 0)", [])?;
+            }
+            // The server never said (an older one), or says no: nobody is relayed as a stranger.
+            assert!(!i.relay_strangers() && !i.get_call_settings().relay_strangers);
+            for who in ["friend", "known", "stranger"] {
+                assert!(!i.relays_stranger(who), "{who}: off by default");
+            }
+            i.note_relay_strangers(false)?;
+            assert!(!i.relays_stranger("stranger"));
+
+            // The server turns it on: everyone who is not a contact, and only them.
+            i.note_relay_strangers(true)?;
+            assert!(i.relay_strangers() && i.get_call_settings().relay_strangers);
+            assert!(i.relays_stranger("stranger"), "never seen");
+            assert!(i.relays_stranger("known"), "someone we talked to without adding them");
+            assert!(!i.relays_stranger("friend"), "a contact connects directly");
+            assert!(!i.relay_only(), "the user's own setting is not touched");
+            // Changing our own settings neither changes nor loses the server's.
+            let st = i.set_call_settings(CallSettingsPatch { relay_only: Some(true), ..Default::default() }).await?;
+            assert_eq!(st, CallSettings { allow_calls: true, relay_only: true, low_data: LowData::Mobile, relay_strangers: true });
+            i.note_relay_strangers(true)?;
+
+            // And off again: back to direct, while the user's relay-only stays on.
+            i.note_relay_strangers(false)?;
+            assert!(!i.relays_stranger("stranger") && !i.relays_stranger("known"));
+            assert!(i.relay_only() && !i.get_call_settings().relay_strangers);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let changes: Vec<bool> = events
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(e, _)| e == "call_settings_changed")
+            .map(|(_, v)| v["relay_strangers"] == true)
+            .collect();
+        assert_eq!(changes, [true, true, false], "the UIs hear of each change, and only of changes");
+    }
+
+    /// `/v1/info` of a server without the setting reads as off.
+    #[test]
+    fn server_info_without_the_setting() {
+        let base = serde_json::json!({ "name": "s", "version": "1", "registration_enabled": true, "max_attachment_bytes": 1, "max_devices": 6 });
+        let info: crate::api::ServerInfoDto = serde_json::from_value(base.clone()).unwrap();
+        assert!(!info.calls_relay_strangers);
+        let mut on = base;
+        on["calls_relay_strangers"] = true.into();
+        let info: crate::api::ServerInfoDto = serde_json::from_value(on).unwrap();
+        assert!(info.calls_relay_strangers);
     }
 }

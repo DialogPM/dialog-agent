@@ -16,7 +16,7 @@ use crate::sanitize;
 const MAX_ATTACHMENT: usize = 100 * 1024 * 1024;
 const AVATAR_DIM: u32 = 512;
 
-fn safe_extension(file_name: &str, mime: &str) -> String {
+pub(super) fn safe_extension(file_name: &str, mime: &str) -> String {
     let from_name = Path::new(file_name)
         .extension()
         .and_then(|e| e.to_str())
@@ -29,7 +29,7 @@ fn safe_extension(file_name: &str, mime: &str) -> String {
 
 /// A file name from someone else: no path, no characters that are special in file systems,
 /// no invisible / bidi characters (which could make "x\u{202E}fdp.exe" look like "xexe.pdf").
-fn sanitize_file_name(name: &str) -> String {
+pub(super) fn sanitize_file_name(name: &str) -> String {
     let base = Path::new(name).file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let cleaned: String = base
         .chars()
@@ -83,7 +83,7 @@ impl Inner {
     ) -> Result<StoredAttachment> {
         let bytes = match (&a.path, &a.data_base64) {
             (Some(p), _) => {
-                let meta = tokio::fs::metadata(p).await?;
+                let meta = crate::platform::afs::metadata(p).await?;
                 if meta.len() as usize > MAX_ATTACHMENT {
                     return Err(CoreError::new(ErrorCode::PayloadTooLarge, "file is larger than 100 MB"));
                 }
@@ -92,7 +92,7 @@ impl Inner {
                 if self.is_own_media(Path::new(p)) {
                     self.read_media_file(Path::new(p)).await?
                 } else {
-                    tokio::fs::read(p).await?
+                    crate::platform::afs::read(p).await?
                 }
             }
             (None, Some(d)) => {
@@ -120,9 +120,11 @@ impl Inner {
         let (mut width, mut height, mut thumbnail) = (a.width, a.height, None);
         let mut file_name = sanitize_file_name(&a.file_name);
         if kind == "image" {
-            // Never the original bytes: metadata (EXIF GPS, ...) is removed here.
-            let processed = tokio::task::spawn_blocking(move || {
-                let p = sanitize::process_outgoing_image(&data);
+            // Never the original bytes: metadata (EXIF GPS, ...) is removed here, in both
+            // qualities (engine/media_settings.rs).
+            let high = a.hd.unwrap_or_else(|| self.send_high_quality());
+            let processed = crate::platform::rt::spawn_blocking(move || {
+                let p = sanitize::process_outgoing_image_q(&data, high);
                 (data, p)
             })
             .await
@@ -181,7 +183,7 @@ impl Inner {
             let path = atts[i].local_path.clone().ok_or_else(|| CoreError::internal("attachment file missing"))?;
             let plain = self.read_media_file(Path::new(&path)).await?;
             let cap = self.max_attachment_bytes();
-            let enc = tokio::task::spawn_blocking(move || crypto::encrypt_attachment_padded(&plain, cap)).await.ctx("encrypt task")?;
+            let enc = crate::platform::rt::spawn_blocking(move || crypto::encrypt_attachment_padded(&plain, cap)).await.ctx("encrypt task")?;
             let id = api.upload_attachment(enc.ciphertext, "message").await?;
             atts[i].cdn_id = Some(id);
             atts[i].key = Some(b64(enc.key));
@@ -283,7 +285,7 @@ impl Inner {
         Ok(())
     }
 
-    fn set_attachment_state(&self, message_id: &str, att_id: &str, state: &str, path: Option<String>) -> Result<()> {
+    pub(super) fn set_attachment_state(&self, message_id: &str, att_id: &str, state: &str, path: Option<String>) -> Result<()> {
         if let Some(row) = self.message_row(message_id)? {
             let mut atts = row.attachments;
             for a in atts.iter_mut().filter(|a| a.id == att_id) {
@@ -310,7 +312,7 @@ impl Inner {
         if retention::is_expired(&a) || self.media_past_retention(row.sent_at, row.received_at) {
             return Err(retention::expired_error());
         }
-        if a.download_state == "done" && a.local_path.as_ref().map(|p| Path::new(p).exists()).unwrap_or(false) {
+        if a.download_state == "done" && a.local_path.as_ref().map(|p| crate::platform::fs::exists(p)).unwrap_or(false) {
             return Ok(());
         }
         if a.download_state == "downloading" {
@@ -333,7 +335,7 @@ impl Inner {
             } else {
                 let key = unb64(&key)?;
                 let digest = unb64(&digest)?;
-                tokio::task::spawn_blocking(move || crypto::decrypt_attachment(&key, &digest, &data))
+                crate::platform::rt::spawn_blocking(move || crypto::decrypt_attachment(&key, &digest, &data))
                     .await
                     .ctx("decrypt task")??
             };
@@ -344,7 +346,7 @@ impl Inner {
             // Before any app decodes it: the real type by its magic bytes (not the sender's
             // word) and the dimensions from the header only (decompression bombs).
             let (plain, check) = if declared_image {
-                let (plain, check) = tokio::task::spawn_blocking(move || {
+                let (plain, check) = crate::platform::rt::spawn_blocking(move || {
                     let c = sanitize::inspect_image(&plain, sanitize::MAX_INCOMING_SIDE, sanitize::MAX_INCOMING_PIXELS);
                     (plain, c)
                 })
@@ -404,7 +406,7 @@ impl Inner {
         if bytes.len() > 20 * 1024 * 1024 {
             return Err(CoreError::invalid("image is too large"));
         }
-        let jpeg = tokio::task::spawn_blocking(move || resize_avatar(&bytes)).await.ctx("avatar task")??;
+        let jpeg = crate::platform::rt::spawn_blocking(move || resize_avatar(&bytes)).await.ctx("avatar task")??;
         let local = self.media_path(&format!("avatar-{tag}-{}.jpg", &crate::util::new_id()[..8]));
         self.write_media_file(&local, jpeg.clone()).await?;
         let enc = crypto::encrypt_attachment(&jpeg);

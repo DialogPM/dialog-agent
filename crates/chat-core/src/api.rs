@@ -12,6 +12,13 @@ use crate::error::{CoreError, ErrorCode, Result};
 
 /// Largest JSON response body accepted from the server (attachments stream separately).
 const MAX_RESPONSE_BYTES: usize = 16 << 20;
+/// The media server's answer to a join (an SDP answer in JSON) is read up to this size.
+const SFU_JOIN_MAX_BYTES: usize = 256 * 1024;
+
+/// Whether `more` bytes still fit after `have` under `cap` (bodies read piece by piece).
+fn fits_cap(have: usize, more: usize, cap: usize) -> bool {
+    have.checked_add(more).is_some_and(|n| n <= cap)
+}
 
 #[derive(Clone)]
 pub struct ApiClient {
@@ -20,6 +27,9 @@ pub struct ApiClient {
     /// Separate connection pool for anonymous (sealed sender) requests, so they never share a
     /// connection with requests that carry our token.
     sealed_http: reqwest::Client,
+    /// Separate connection pool for map tiles (`map_tile`): anonymous, never on a connection
+    /// that carried our token.
+    tiles_http: reqwest::Client,
     token: Option<String>,
 }
 
@@ -94,6 +104,10 @@ pub struct ServerInfoDto {
     pub phone_verification_enabled: bool,
     pub max_attachment_bytes: i64,
     pub max_devices: i64,
+    /// The operator's setting: calls with people who are not our contacts go through the TURN
+    /// relay only (engine/call_settings.rs). Absent on older servers: off.
+    #[serde(default)]
+    pub calls_relay_strangers: bool,
     /// Public key that signs the sender certificates of sealed messages.
     #[serde(default)]
     pub sealed_sender_trust_root: Option<String>,
@@ -113,6 +127,17 @@ pub struct ServerInfoDto {
     /// servers without an admin API.
     #[serde(default)]
     pub operator_keys: Vec<String>,
+    /// Map tiles through the server (GET /v1/tiles/...); absent when the server has none.
+    #[serde(default)]
+    pub tiles: Option<TilesInfoDto>,
+}
+
+/// The `tiles` key of /v1/info.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct TilesInfoDto {
+    pub max_zoom: u8,
+    #[serde(default)]
+    pub attribution: String,
 }
 
 /// One platform's entry of `client_versions`: versions "major.minor.patch".
@@ -172,6 +197,12 @@ pub struct RecoverReq {
     pub auth_key: String,
     pub wrapped_account_key: String,
     pub device: DeviceDto,
+    /// The new recovery phrase's key and the copy of the account secret it opens
+    /// (crypto::seal_recovery_box). Omitted for servers that do not replace the phrase.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_recovery_public_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_box: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -199,6 +230,10 @@ pub struct AccountDto {
     pub kdf: Option<crate::crypto::KdfParams>,
     #[serde(default)]
     pub wrapped_account_key: Option<String>,
+    /// The copy of the account secret the recovery phrase opens, for an account recovered
+    /// since the audit of 17 December 2026 (crypto::seal_recovery_box); None otherwise.
+    #[serde(default)]
+    pub recovery_box: Option<String>,
     /// New password logins need approval from one of the account's devices.
     #[serde(default)]
     pub login_approval: bool,
@@ -408,6 +443,9 @@ pub struct GroupDto {
     /// Pending join requests (admins only, 0 for members).
     #[serde(default)]
     pub join_requests: i64,
+    /// The name under which the group is public (anyone finds and joins it), if any.
+    #[serde(default)]
+    pub public_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -442,17 +480,16 @@ pub struct VaultPageDto {
 impl ApiClient {
     pub fn new(base: &str, token: Option<String>) -> Self {
         let build = || {
-            reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(60))
-                // Never follow redirects: reqwest keeps Authorization on a same-host redirect
-                // (https -> http included) and never strips our own auth headers.
-                .redirect(reqwest::redirect::Policy::none())
-                .user_agent(concat!("Dialog/", env!("CARGO_PKG_VERSION")))
-                .build()
+            // Never follow redirects: reqwest keeps Authorization on a same-host redirect
+            // (https -> http included) and never strips our own auth headers (platform::http).
+            let b = crate::platform::http::client_builder(Duration::from_secs(10), Duration::from_secs(60));
+            // A browser sends its own User-Agent.
+            #[cfg(not(target_arch = "wasm32"))]
+            let b = b.user_agent(concat!("Dialog/", env!("CARGO_PKG_VERSION")));
+            b.build()
                 .expect("http client")
         };
-        Self { base: base.trim_end_matches('/').to_string(), http: build(), sealed_http: build(), token }
+        Self { base: base.trim_end_matches('/').to_string(), http: build(), sealed_http: build(), tiles_http: build(), token }
     }
 
     pub fn token(&self) -> Option<&str> {
@@ -460,7 +497,7 @@ impl ApiClient {
     }
 
     pub fn with_token(&self, token: String) -> Self {
-        Self { base: self.base.clone(), http: self.http.clone(), sealed_http: self.sealed_http.clone(), token: Some(token) }
+        Self { base: self.base.clone(), http: self.http.clone(), sealed_http: self.sealed_http.clone(), tiles_http: self.tiles_http.clone(), token: Some(token) }
     }
 
     fn url(&self, path: &str) -> String {
@@ -468,7 +505,7 @@ impl ApiClient {
     }
 
     fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
-        let mut rb = self.http.request(method, self.url(path));
+        let mut rb = crate::platform::http::request(self.http.request(method, self.url(path)));
         if let Some(t) = &self.token {
             rb = rb.bearer_auth(t);
         }
@@ -557,6 +594,57 @@ impl ApiClient {
         self.get("/v1/info").await
     }
 
+    /// Joins a large call at the media server (`POST {sfu}/v1/join`, server-sfu/src/server.rs):
+    /// anonymous (the admission token is in the body; our account token never goes there), at
+    /// most 256 KiB back. The HTTP status and the media server's error code on failure.
+    pub async fn sfu_join(&self, sfu_url: &str, body: &Value) -> std::result::Result<Value, (u16, String)> {
+        use futures_util::StreamExt;
+        let url = format!("{}/v1/join", sfu_url.trim_end_matches('/'));
+        let resp = self.tiles_http.post(url).json(body).send().await.map_err(|e| (0, format!("network: {e}")))?;
+        let status = resp.status().as_u16();
+        // Read with the cap: the body is never held whole before it is measured (the media
+        // server is another machine than our server, and may be anyone's).
+        if resp.content_length().is_some_and(|n| n > SFU_JOIN_MAX_BYTES as u64) {
+            return Err((status, "too_large".into()));
+        }
+        let mut stream = resp.bytes_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| (status, format!("network: {e}")))?;
+            if !fits_cap(bytes.len(), chunk.len(), SFU_JOIN_MAX_BYTES) {
+                return Err((status, "too_large".into()));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        if !(200..300).contains(&status) {
+            let code = v.get("error").and_then(Value::as_str).unwrap_or("unavailable").chars().take(32).collect();
+            return Err((status, code));
+        }
+        Ok(v)
+    }
+
+    /// One map tile (PNG) through the server's tile cache (engine/maps.rs): anonymous (no
+    /// token, a connection pool of its own), at most 1 MiB.
+    pub async fn map_tile(&self, z: u8, x: u32, y: u32) -> Result<Vec<u8>> {
+        use futures_util::StreamExt;
+        let resp = self.tiles_http.get(self.url(&format!("/v1/tiles/{z}/{x}/{y}.png"))).send().await.map_err(ApiErrorOrNet::from)?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(CoreError::new(if status == StatusCode::NOT_FOUND { ErrorCode::NotFound } else { ErrorCode::Network }, format!("tile: HTTP {}", status.as_u16())));
+        }
+        let mut stream = resp.bytes_stream();
+        let mut buf = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(ApiErrorOrNet::from)?;
+            if buf.len() + chunk.len() > 1 << 20 {
+                return Err(CoreError::internal("tile too large"));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(buf)
+    }
+
     /// Anonymous request authorized by the recipient's unidentified access key.
     async fn sealed_json<B: Serialize + ?Sized, T: DeserializeOwned>(
         &self,
@@ -565,7 +653,7 @@ impl ApiClient {
         access_key: &[u8; 16],
         body: Option<&B>,
     ) -> ApiResult<T> {
-        let mut rb = self.sealed_http.request(method, self.url(path)).header("Unidentified-Access-Key", crate::crypto::b64(access_key));
+        let mut rb = crate::platform::http::request(self.sealed_http.request(method, self.url(path))).header("Unidentified-Access-Key", crate::crypto::b64(access_key));
         if let Some(b) = body {
             rb = rb.json(b);
         }
@@ -578,7 +666,7 @@ impl ApiClient {
     /// Anonymous private-group (v2) request, authorized by a zkgroup presentation in the
     /// Group-Auth header (never the account token: the server must not link us to the group).
     pub async fn group_v2_json<T: DeserializeOwned>(&self, method: Method, path: &str, auth: &str, body: Option<&Value>) -> ApiResult<T> {
-        let mut rb = self.sealed_http.request(method, self.url(path)).header("Group-Auth", auth);
+        let mut rb = crate::platform::http::request(self.sealed_http.request(method, self.url(path))).header("Group-Auth", auth);
         if let Some(b) = body {
             rb = rb.json(b);
         }
@@ -599,7 +687,7 @@ impl ApiClient {
     /// Unauthenticated GET on the anonymous connection pool (key transparency lookups must not
     /// tell the server who is asking).
     pub async fn get_anonymous<T: DeserializeOwned>(&self, path: &str) -> ApiResult<T> {
-        let resp = Self::check(self.sealed_http.get(self.url(path)).send().await?).await?;
+        let resp = Self::check(crate::platform::http::request(self.sealed_http.get(self.url(path))).send().await?).await?;
         let bytes = Self::body_limited(resp).await?;
         serde_json::from_slice(&bytes).map_err(|e| ApiErrorOrNet::Net(CoreError::internal(format!("decode {path}: {e}"))))
     }
@@ -644,9 +732,9 @@ impl ApiClient {
             .timeout(Duration::from_secs(600))
             .send()
             .await?;
-        let mut resp = Self::check(resp).await?;
+        let mut body = crate::platform::http::Chunks::new(Self::check(resp).await?);
         let mut out = Vec::new();
-        while let Some(chunk) = resp.chunk().await? {
+        while let Some(chunk) = body.next().await? {
             out.extend_from_slice(&chunk);
             if out.len() > max {
                 return Err(CoreError::new(ErrorCode::PayloadTooLarge, "attachment too large"));
@@ -665,5 +753,20 @@ impl ApiClient {
             self.base.clone()
         };
         format!("{base}/v1/ws")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bodies read piece by piece stop at their cap, whatever the pieces' sizes.
+    #[test]
+    fn capped_bodies() {
+        assert!(fits_cap(0, SFU_JOIN_MAX_BYTES, SFU_JOIN_MAX_BYTES));
+        assert!(!fits_cap(1, SFU_JOIN_MAX_BYTES, SFU_JOIN_MAX_BYTES));
+        assert!(!fits_cap(SFU_JOIN_MAX_BYTES, 1, SFU_JOIN_MAX_BYTES));
+        assert!(fits_cap(SFU_JOIN_MAX_BYTES - 1, 1, SFU_JOIN_MAX_BYTES));
+        assert!(!fits_cap(usize::MAX, 2, SFU_JOIN_MAX_BYTES));
     }
 }

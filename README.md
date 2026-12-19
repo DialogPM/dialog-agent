@@ -110,6 +110,75 @@ the agent's data directory (`downloads/`) and returns its path.
 command menu of the person's composer (at most 50; 1-32 characters `a-z`, `0-9`, `_`; an
 empty list removes them). Choosing one sends it as text, e.g. `/stop`.
 
+## Voice calls
+
+An agent answers the voice calls people place to it from the apps, hears the caller and
+speaks. A call is one-to-one and voice only; it is encrypted between the two devices like
+any call. Several calls can go on at once.
+
+```python
+from dialog_agent import Agent
+
+with Agent() as agent:
+    for event in agent.events():
+        if event["event"] == "call":
+            call = agent.answer_call(event["call_id"], sample_rate=16000)
+            call.write(greeting_pcm)                 # queued; played once the call connects
+            while (frame := call.read()) is not None:    # about 20 ms of the caller's voice
+                reply = robot.hear(frame)            # your speech recognition and synthesis
+                if reply.caller_started_speaking:
+                    call.clear()                     # stop saying what was queued
+                if reply.pcm:
+                    call.write(reply.pcm)
+```
+
+(One call at a time in this sketch; run each call's loop in its own thread to take several.)
+
+**Sound** is raw: 16-bit little-endian mono samples at the `sample_rate` you choose (8000,
+12000, 16000, 24000 or 48000; 16000 by default), with no header. What you read comes in
+pieces of about 20 ms. What you write can have any length: it is queued and played to the
+other side in real time, so a whole sentence can be written at once; `queued_ms` says how
+much is still to be played and `clear` drops it. While nothing is queued the other side hears
+silence. Sound that is not read is dropped after ten seconds' worth.
+
+| Event | |
+|---|---|
+| `{"event": "call", "call_id", "conversation_id", "from", "video"}` | a call rings. Answer or decline it; left alone it becomes a missed call after a minute. `video`: the caller asked for video (the agent answers with voice only) |
+| `{"event": "call_connected", "call_id"}` | the two devices are connected: sound flows |
+| `{"event": "call_ended", "call_id", "reason"}` | over: `hangup` (the agent ended it), `remote_hangup`, `failed` (no connection, or it was lost); of a call that was not answered: `missed`, `cancelled` (the caller gave up), `declined`, `answered_elsewhere`; of a call the agent placed: `no_answer`, `declined`, `busy`, `unavailable`, `need_permission` |
+
+| | Python | Rust | Protocol |
+|---|---|---|---|
+| answer | `agent.answer_call(call_id, sample_rate=)` | `agent.answer(call_id, CallOptions)` | `call_answer` `{call_id, sample_rate}` |
+| refuse | `agent.decline_call(call_id)` | `agent.decline(call_id)` | `call_decline` `{call_id}` |
+| call someone | `agent.place_call(to, sample_rate=)` | `agent.call(to, CallOptions)` | `call` `{to, sample_rate}` |
+| hear | `call.read(timeout=)` | `call.recv().await` | `call_audio` events `{call_id, pcm}` (base64) |
+| speak | `call.write(pcm)` | `call.send(&pcm)` | `call_audio` `{call_id, pcm}` (base64) |
+| stop speaking | `call.clear()` | `call.clear()` | `call_clear` `{call_id}` |
+| end | `call.hang_up()` | `call.hang_up().await` | `call_hang_up` `{call_id}` |
+
+Calls from accounts outside `DIALOG_AGENT_ALLOWED` do not ring. A stranger's first calls
+ring like in the apps, and answering one accepts their conversation. The call shows in the
+conversation on both sides ("Voice call, 2 min", "Missed call").
+
+A call the agent places rings for a minute; `wait_connected` (Rust `Call::connected`) says
+whether the person answered. A person who has not accepted the agent's conversation hears
+only its first few calls ring.
+
+**Network.** The agent offers its own address and the one the server's STUN service sees,
+and sends sound over UDP. It has no TURN client of its own: on a network that lets no UDP
+out the call does not connect and ends as `failed` after 30 seconds, and so does a call that
+must go through the relay only (the account's "relay calls" setting, or the server's setting
+for calls with strangers). Behind an ordinary router the call is expected to connect,
+also with a caller on mobile data (through the caller's relay).
+
+**Building.** Calls are the `calls` feature of the `dialog-agent` crate, on by default. It
+brings in the Opus codec (libopus, built from source: a C compiler and `cmake` are needed)
+and a WebRTC library. `--no-default-features` builds the program without calls.
+
+The Node.js library has no helpers for calls yet; the protocol methods above work through
+`agent.call(method, params)`.
+
 ## Sessions
 
 A person may turn on sessions in their conversation with the agent: one chat in their list,

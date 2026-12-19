@@ -101,6 +101,48 @@ class AgentTest(unittest.TestCase):
             t.join(5)
             self.assertTrue(got and got[0].approved)
 
+    def test_voice_calls(self):
+        os.environ["FAKE_AGENT_CALL"] = "1"
+        try:
+            with agent() as a:
+                ringing = next(e for e in a.events(timeout=5) if e["event"] == "call")
+                self.assertEqual((ringing["call_id"], ringing["from"], ringing["video"]), ("k1", "u1", False))
+                with self.assertRaises(AgentError) as e:
+                    a.answer_call("k1", sample_rate=44100)
+                self.assertEqual(e.exception.code, "invalid_input")
+                call = a.answer_call("k1", sample_rate=8000)
+                self.assertEqual((call.call_id, call.sample_rate), ("k1", 8000))
+                self.assertTrue(call.wait_connected(5) and call.connected)
+                frame = bytes(range(64)) * 5
+                self.assertEqual(call.write(frame), 20)
+                self.assertEqual(call.read(timeout=5), frame, "the sound comes back as bytes")
+                self.assertIsNone(call.read(timeout=0.05), "nothing more yet")
+                self.assertIsNone(call.ended)
+                self.assertEqual(call.queued_ms(), 20)
+                call.clear()
+                self.assertEqual(call.queued_ms(), 0)
+                call.hang_up()
+                self.assertIsNone(call.read(timeout=5), "over")
+                self.assertEqual(call.ended, "hangup")
+                self.assertFalse(call.connected)
+                call.hang_up()
+                with self.assertRaises(AgentError) as e:
+                    call.write(frame)
+                self.assertEqual(e.exception.code, "not_found")
+                kinds = [e["event"] for e in a.events(timeout=0.5) if e["event"].startswith("call")]
+                self.assertEqual(kinds, ["call_connected", "call_ended"], "the sound is not among the events")
+                # A call the agent places: its first sound arrives before the call's own id.
+                placed = a.place_call("@ana", sample_rate=16000)
+                self.assertEqual((placed.call_id, placed.sample_rate), ("k2", 16000))
+                self.assertEqual(placed.read(timeout=5), b"\x01\x00\x02\x00")
+                self.assertTrue(placed.wait_connected(5))
+                with self.assertRaises(AgentError):
+                    a.decline_call("k9")
+            self.assertEqual(placed.ended, "failed", "the program stopped under the call")
+            self.assertIsNone(placed.read(timeout=1))
+        finally:
+            del os.environ["FAKE_AGENT_CALL"]
+
     def test_wrong_password(self):
         with self.assertRaises(AgentError) as e:
             agent(password="wrong")

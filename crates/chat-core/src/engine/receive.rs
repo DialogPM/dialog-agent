@@ -21,7 +21,6 @@ use crate::util::now_ms;
 
 /// Images and voice notes up to this size are downloaded automatically (accepted
 /// conversations only, see engine/requests.rs).
-pub(super) const AUTO_DOWNLOAD_MAX: i64 = 16 * 1024 * 1024;
 /// Delete-for-everyone is accepted for messages up to this age.
 const DELETE_WINDOW_MS: i64 = 2 * 24 * 3600 * 1000 + 3600 * 1000;
 /// Edits are accepted for messages up to this age.
@@ -147,10 +146,10 @@ impl Inner {
                 if from_me {
                     // Our own message, received as a group member on another device.
                     if dm.group_id.is_some() {
-                        self.handle_data(&me, env.source_device, dm, true).await?;
+                        self.handle_data(&me, env.source_device, dm, true, env.server_timestamp).await?;
                     }
                 } else {
-                    self.handle_data(&env.source_account, env.source_device, dm, false).await?;
+                    self.handle_data(&env.source_account, env.source_device, dm, false, env.server_timestamp).await?;
                 }
             }
             Content::Receipt { kind, ids } => {
@@ -191,7 +190,7 @@ impl Inner {
                     self.update_profile_key(&env.source_account, &profile_key).await;
                     let me = self.clone();
                     let who = env.source_account.clone();
-                    tokio::task::spawn_local(async move {
+                    crate::platform::rt::spawn_local(async move {
                         if let Err(e) = me.fetch_profile(&who).await {
                             log::warn!("profile {who}: {e}");
                         }
@@ -218,6 +217,23 @@ impl Inner {
             Content::GroupHistoryCleared { group_id, before } => {
                 if env.kind == 7 && env.group_id.as_deref() == Some(group_id.as_str()) {
                     self.on_group_history_cleared(&group_id, &env.source_account, before)?;
+                }
+            }
+            // Group admin tools (engine/group_admin.rs): to the group, or pairwise from an admin
+            // to a member who joined (labels only). The sender is checked there.
+            Content::GroupLabels { group_id, labels, admins_only, rule_at } => {
+                if env.kind != 7 || env.group_id.as_deref() == Some(group_id.as_str()) {
+                    self.on_group_labels(&env.source_account, &group_id, labels, admins_only, rule_at)?;
+                }
+            }
+            Content::GroupEnded { group_id, at } => {
+                if env.kind == 7 && env.group_id.as_deref() == Some(group_id.as_str()) {
+                    self.on_group_ended(&env.source_account, &group_id, at, env.server_timestamp)?;
+                }
+            }
+            Content::GroupMemberMessagesDeleted { group_id, account, before } => {
+                if env.kind == 7 && env.group_id.as_deref() == Some(group_id.as_str()) {
+                    self.on_member_messages_deleted(&env.source_account, &group_id, &account, before)?;
                 }
             }
             Content::Call(signal) if signal.group_id.is_some() => {
@@ -289,6 +305,11 @@ impl Inner {
             self.delete_sender_key_shared_for(requester, device)?;
         }
         let Some(id) = id else { return Ok(()) };
+        // Not a message from before the requester was added: sender keys kept it from them.
+        if group_id.as_deref().and_then(|g| self.attested_member_since(g, requester)).is_some_and(|since| timestamp < since) {
+            log::warn!("ignoring resend request from {requester} for {id}: sent before they joined the group");
+            return Ok(());
+        }
         // Still in our outbox (or failed): it goes out with the next send attempt anyway.
         if self.message_row(&id)?.is_none_or(|m| m.status == "pending" || m.status == "failed") {
             return Ok(());
@@ -399,11 +420,20 @@ impl Inner {
             SyncMessage::ViewOnceOpened { sender, id } => self.apply_view_once_opened_sync(&sender, &id),
             SyncMessage::ProfileKey { key } => self.apply_profile_key_sync(&key).await,
             SyncMessage::Sessions { peer, state } => self.apply_sessions_sync(&peer, state),
+            // Stars and "delete for me" (engine/marks.rs, engine/wipe.rs).
+            SyncMessage::Starred { sender, id, starred } => self.apply_star_sync(&sender, &id, starred),
+            SyncMessage::DeletedForMe { entries } => self.apply_deleted_for_me_sync(&entries),
+            SyncMessage::ClearedForMe { peer, group_id, before, remove } => self.apply_cleared_for_me_sync(peer.as_deref(), group_id.as_deref(), before, remove),
+            SyncMessage::CallLog { seen_at, cleared_at, deleted } => self.apply_call_log_sync(seen_at, cleared_at, deleted),
+            // Attachments asked of our other devices (engine/attachment_backfill.rs).
+            SyncMessage::AttachmentRequest { sender, id, attachment } => self.on_attachment_request(sender, id, attachment),
+            SyncMessage::AttachmentReupload { sender, id, attachment, upload } => self.on_attachment_reupload(sender, id, attachment, upload),
         }
     }
 
-    /// Handles a data message from `sender` (another account, or ourselves via a group).
-    async fn handle_data(self: &Rc<Self>, sender: &str, device: u32, dm: DataMessage, outgoing: bool) -> Result<()> {
+    /// Handles a data message from `sender` (another account, or ourselves via a group), in an
+    /// envelope the server received at `received` (its clock; 0: unknown).
+    async fn handle_data(self: &Rc<Self>, sender: &str, device: u32, dm: DataMessage, outgoing: bool, received: i64) -> Result<()> {
         // Sender-chosen ids become file names (attachments) and row keys: UUIDs only.
         let targets_ok = dm.quote.as_deref().is_none_or(crate::util::is_id)
             && dm.delete.as_deref().is_none_or(crate::util::is_id)
@@ -443,7 +473,7 @@ impl Inner {
                         }
                     }
                 };
-                self.apply_data(&conv_id, sender, device, dm, outgoing)
+                self.apply_data_received(&conv_id, sender, device, dm, outgoing, received)
             }
             None => self.handle_data_in_direct(sender, device, sender, dm, outgoing).await,
         }
@@ -465,12 +495,33 @@ impl Inner {
     }
 
     /// Applies a data message to a conversation (new message or modification).
-    pub(super) fn apply_data(self: &Rc<Self>, conv_id: &str, sender: &str, device: u32, mut dm: DataMessage, outgoing: bool) -> Result<()> {
+    pub(super) fn apply_data(self: &Rc<Self>, conv_id: &str, sender: &str, device: u32, dm: DataMessage, outgoing: bool) -> Result<()> {
+        self.apply_data_received(conv_id, sender, device, dm, outgoing, 0)
+    }
+
+    /// [`Self::apply_data`] for a message out of an envelope the server received at `received`
+    /// (its clock, milliseconds; 0: unknown, the moment it is applied counts).
+    pub(super) fn apply_data_received(
+        self: &Rc<Self>,
+        conv_id: &str,
+        sender: &str,
+        device: u32,
+        mut dm: DataMessage,
+        outgoing: bool,
+        received: i64,
+    ) -> Result<()> {
         let now = now_ms();
         // Senders choose `sent_at`; never let it lie far in the future (list ordering).
         dm.sent_at = dm.sent_at.min(now + 5 * 60_000);
         if !limit_incoming(&mut dm) {
             log::warn!("dropping malformed message from {sender}");
+            return Ok(());
+        }
+        // A group that ended (engine/group_admin.rs) takes nothing from after its end: no
+        // message, and no change to the messages in it (reactions, edits, deletions, pins,
+        // votes, everything below). Judged by the server's time, not the sender's `sent_at`.
+        if self.closed_by_end(conv_id, dm.sent_at, received) {
+            log::warn!("dropping a message from {sender}: its group has ended");
             return Ok(());
         }
         if let Some(reaction) = &dm.reaction {
@@ -492,7 +543,11 @@ impl Inner {
         }
         if let Some(edit) = &dm.edit {
             if let Some((author, sent_at)) = self.message_author(&edit.target_id, conv_id)? {
-                if author == sender && dm.sent_at.saturating_sub(sent_at) <= EDIT_WINDOW_MS && self.prompt_of(&edit.target_id).is_none() {
+                let structured = self.prompt_of(&edit.target_id).is_some()
+                    || self.poll_of(&edit.target_id).is_some()
+                    || self.live_row(&edit.target_id).is_some()
+                    || self.message_row(&edit.target_id)?.is_some_and(|m| m.view_once != 0);
+                if author == sender && dm.sent_at.saturating_sub(sent_at) <= EDIT_WINDOW_MS && !structured {
                     let mentions = super::messages::sanitize_mentions(Some(&edit.body), &edit.mentions);
                     let mentions_json = (!mentions.is_empty()).then(|| serde_json::to_string(&mentions)).transpose()?;
                     // Keeps the previous text; past MAX_EDITS edits the message stays as is.
@@ -508,15 +563,39 @@ impl Inner {
         }
         if let Some(target) = &dm.delete {
             if let Some((author, sent_at)) = self.message_author(target, conv_id)? {
-                let is_admin_delete = false;
-                if (author == sender || is_admin_delete) && dm.sent_at.saturating_sub(sent_at) <= DELETE_WINDOW_MS {
+                // The author within the window, or (groups) an admin at any time. Whether the
+                // sender is an admin comes from the group's attested member list on this device
+                // (engine/attest.rs), never from the message or the server's list.
+                let own = author == sender && dm.sent_at.saturating_sub(sent_at) <= DELETE_WINDOW_MS;
+                let by_admin = !own && self.admin_may_delete(conv_id, sender, target)?;
+                if own || by_admin {
                     self.mark_deleted_for_everyone(target)?;
+                    if by_admin && author != sender {
+                        self.set_deleted_by(target, sender)?;
+                    }
                     self.emit_message(target, false);
                     self.emit_conversation(conv_id);
                     self.vault_put_message(target);
+                } else if author != sender {
+                    log::warn!("ignoring a delete from {sender}: neither the author nor an attested admin");
                 }
             }
             return Ok(());
+        }
+        // Live locations (engine/live_location.rs): a position or the end changes the message.
+        if let Some(u) = &dm.live_update {
+            return self.apply_live_update(conv_id, sender, &dm.id, u, dm.sent_at);
+        }
+        // Shared pins (engine/marks.rs): not a message, only a notice of it.
+        if let Some(p) = &dm.pin {
+            return self.apply_pin(conv_id, sender, &dm.id, p, dm.sent_at);
+        }
+        // Polls (engine/polls.rs): a vote or a close changes the poll's message.
+        if let Some(v) = &dm.poll_vote {
+            return self.apply_poll_vote(conv_id, sender, &dm.id, v, dm.sent_at);
+        }
+        if let Some(target) = &dm.poll_close {
+            return self.apply_poll_close(conv_id, sender, &dm.id, target, dm.sent_at);
         }
         // Structured requests (engine/prompts.rs): an answer or a withdrawal changes the
         // request's message and is not a message itself.
@@ -536,6 +615,13 @@ impl Inner {
         }
         if let Some(commands) = &dm.commands {
             return self.apply_agent_commands(conv_id, commands, outgoing);
+        }
+        // Screenshot notices (engine/screen_capture.rs): a notice or a change of the setting.
+        if let Some(kind) = &dm.screen_capture {
+            return self.apply_screen_capture(conv_id, sender, kind, &dm.id, dm.sent_at, outgoing);
+        }
+        if let Some(on) = dm.screenshot_notices {
+            return self.apply_screenshot_notices(conv_id, sender, on, &dm.id, dm.sent_at, outgoing);
         }
         if dm.timer_update {
             if self.conversation_row(conv_id)?.group_id.is_some() {
@@ -560,7 +646,14 @@ impl Inner {
             self.vault_put_conversation(conv_id);
             return Ok(());
         }
-        if dm.view_once {
+        // A view-once text (engine/view_once.rs; `limit_incoming` checked its shape): our own,
+        // from another device, is stored without its text, like the sender's copy.
+        let once_text = dm.view_once && dm.once_text.is_some();
+        if once_text {
+            if outgoing {
+                dm.body = None;
+            }
+        } else if dm.view_once {
             // Exactly one photo, video or voice note, nothing else (engine/view_once.rs).
             dm.body = None;
             dm.mentions.clear();
@@ -573,7 +666,7 @@ impl Inner {
             }
         }
         let contacts = sanitize_contacts(&dm.contacts);
-        if dm.body.as_deref().unwrap_or("").is_empty() && dm.attachments.is_empty() && dm.location.is_none() && contacts.is_empty() {
+        if dm.body.as_deref().unwrap_or("").is_empty() && dm.attachments.is_empty() && dm.location.is_none() && contacts.is_empty() && !once_text {
             return Ok(());
         }
         // Disappearing timer: our own messages (from another device) count from sending,
@@ -589,19 +682,26 @@ impl Inner {
             .iter()
             .enumerate()
             .filter(|(_, a)| {
-                let kind_ok = if dm.view_once {
-                    !outgoing && super::view_once::valid_view_once_kind(&a.kind)
+                // View-once media is always fetched (it is shown once, from here); the rest by
+                // the auto-download rules (engine/media_settings.rs).
+                let wanted = if dm.view_once {
+                    !outgoing && super::view_once::valid_view_once_kind(&a.kind) && a.size <= super::media_settings::AUTO_DOWNLOAD_MAX
                 } else {
-                    a.kind == "image" || a.kind == "voice"
+                    self.auto_download_allowed(&a.kind, a.size)
                 };
                 // Delivered after the retention limit: stored erased, nothing to fetch.
-                accepted && kind_ok && a.size <= AUTO_DOWNLOAD_MAX && !self.media_past_retention(dm.sent_at, now)
+                accepted && wanted && !self.media_past_retention(dm.sent_at, now)
             })
             .map(|(i, _)| format!("{}-{i}", dm.id))
             .collect();
         let id = dm.id.clone();
         if self.message_row(&id)?.is_some() {
             return Ok(()); // already here (the insert below would ignore it)
+        }
+        // A late copy of our own message (from another of our devices) that an admin deleted
+        // with all of our messages stays deleted; `insert_message` checks the others' copies.
+        if outgoing && self.deleted_with_member(conv_id, sender, dm.sent_at) {
+            return Ok(());
         }
         let session_id = self.session_for_received(conv_id, dm.session.as_ref(), outgoing, &id)?;
         let inserted = self.insert_message(NewMessage {
@@ -649,8 +749,21 @@ impl Inner {
         if let Some(prompt) = &dm.prompt {
             self.store_prompt(&id, prompt)?;
         }
+        // Reply privately (engine/private_replies.rs), checked by `limit_incoming`.
+        if let Some(pq) = &dm.private_quote {
+            self.store_private_quote(&id, pq)?;
+        }
+        if let Some(poll) = &dm.poll {
+            self.store_poll(&id, conv_id, poll)?;
+        }
+        if let Some(live) = &dm.live_location {
+            self.store_live(&id, conv_id, sender, device, live, dm.sent_at)?;
+            if outgoing {
+                self.emit_live_locations();
+            }
+        }
         if dm.view_once {
-            self.mark_view_once(&id)?;
+            self.mark_view_once(&id, dm.visible_for)?;
         }
         if !outgoing {
             self.clear_undecryptable(sender, dm.sent_at)?;
@@ -676,7 +789,7 @@ impl Inner {
         for att_id in auto_download {
             let me = self.clone();
             let mid = id.clone();
-            tokio::task::spawn_local(async move {
+            crate::platform::rt::spawn_local(async move {
                 if let Err(e) = me.download_attachment(&mid, &att_id).await {
                     log::warn!("auto-download {att_id}: {e}");
                 }
@@ -697,6 +810,17 @@ impl Inner {
             )
             .optional()?
             .is_some())
+    }
+
+    /// Whether `sender` may delete `target` for everyone as a group admin: the conversation is a
+    /// group, `sender` is an admin in this device's attested member list, and the target is a
+    /// message (not a notice). Direct conversations have no admins.
+    pub(super) fn admin_may_delete(&self, conv_id: &str, sender: &str, target: &str) -> Result<bool> {
+        let Some(gid) = self.conversation_row(conv_id)?.group_id else { return Ok(false) };
+        if !self.is_attested_admin(&gid, sender) {
+            return Ok(false);
+        }
+        Ok(self.message_row(target)?.is_some_and(|m| m.kind != "system" && m.conversation_id == conv_id))
     }
 
     fn message_author(&self, id: &str, conv_id: &str) -> Result<Option<(String, i64)>> {
@@ -777,6 +901,7 @@ fn sanitize_contacts(contacts: &[SharedContact]) -> Vec<SharedContact> {
             account_id: c.account_id.clone(),
             number: c.number.clone(),
             name: crate::sanitize::clean_display_text(&c.name, 100),
+            key_fp: c.key_fp.as_deref().and_then(super::trust::parse_fingerprint),
         })
         .collect()
 }
@@ -800,6 +925,14 @@ pub(super) fn limit_incoming(dm: &mut DataMessage) -> bool {
     if dm.reaction.as_ref().and_then(|r| r.emoji.as_deref()).is_some_and(|e| !is_single_emoji(e)) {
         return false;
     }
+    // View-once texts and `visible_for` (engine/view_once.rs): a view-once text that does not
+    // hold is dropped whole, never shown as an ordinary message.
+    if !super::view_once::limit_view_once_fields(dm) {
+        return false;
+    }
+    if !super::screen_capture::limit_screen_capture_fields(dm) {
+        return false;
+    }
     // Structured requests (engine/prompts.rs): direct chats only, alone in their message; a
     // request that does not hold is dropped and its text stays an ordinary message.
     let plain = dm.group_id.is_none() && dm.attachments.is_empty() && !dm.view_once && dm.location.is_none() && dm.contacts.is_empty();
@@ -814,10 +947,22 @@ pub(super) fn limit_incoming(dm: &mut DataMessage) -> bool {
     {
         return false;
     }
+    if !super::polls::limit_poll_fields(dm) {
+        return false;
+    }
+    if dm.pin.as_ref().is_some_and(|p| !crate::sanitize::is_valid_pin(p)) {
+        return false;
+    }
     if !super::sessions::limit_session_fields(dm) {
         return false;
     }
     super::agent_control::limit_control_fields(dm);
+    // Reply privately (engine/private_replies.rs): a group reference that does not hold goes,
+    // the message stays an ordinary reply.
+    let (direct, quote) = (dm.group_id.is_none(), dm.quote.clone());
+    if dm.private_quote.as_mut().is_some_and(|pq| !crate::sanitize::sanitize_private_quote(pq, direct, quote.as_deref())) {
+        dm.private_quote = None;
+    }
     dm.attachments.truncate(MAX_ATTACHMENTS);
     dm.expire_timer = dm.expire_timer.clamp(0, 10 * 365 * 24 * 3600);
     if let Some(loc) = dm.location.as_mut() {
@@ -829,5 +974,6 @@ pub(super) fn limit_incoming(dm: &mut DataMessage) -> bool {
             loc.address = loc.address.as_deref().map(|a| clean_display_text(a, 500)).filter(|a| !a.is_empty());
         }
     }
-    true
+    // Live locations (engine/live_location.rs), once the location itself was checked.
+    super::live_location::limit_live_fields(dm)
 }

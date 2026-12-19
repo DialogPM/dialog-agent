@@ -1,6 +1,10 @@
 //! Group invite links.
 //!
-//! A link carries a random 16-byte secret S (`chatapp://join/<base64url S>`). Two keys are
+//! A link carries a random 16-byte secret S. On the official server it is a web address,
+//! `https://dialog.pm/join/#<base64url S>`, that can be posted anywhere: S is in the fragment,
+//! which a browser never sends, so the website does not see it; its page hands S to the
+//! installed app as `dialog://join/<S>`. On any other server the link is
+//! `chatapp://join/<S>` (the web page could not tell which server it means). Two keys are
 //! derived from it: a token, sent to the server (which stores only its hash), and a blob key,
 //! which never leaves the clients. The blob, stored by the server and returned to anyone who
 //! presents the token, is encrypted with the blob key and previews the group (name,
@@ -8,6 +12,11 @@
 //! can read the group metadata right away. With approval, the request carries the
 //! requester's name and profile key encrypted with the blob key, and the approving admin
 //! delivers the group key pairwise (end-to-end) like any added member.
+//!
+//! A public group is a group whose admins published the link under a name (@name): the server
+//! then holds S and hands it to anyone who asks for the name (`find_public_group`), so such a
+//! group is open to everyone, the server included. What members write is still encrypted to
+//! the members; whoever wants to read it has to join, and shows in the member list.
 //!
 //! S lives in the encrypted group metadata, so every admin's device can show and update the
 //! link. Removing a member replaces the link (the removed member knew it).
@@ -28,6 +37,10 @@ use crate::model::GroupInfo;
 use crate::util::now_ms;
 
 const LINK_PREFIX: &str = "chatapp://join/";
+/// The web form of a link, for groups on [`WEB_LINK_SERVER`] (the site's /join/ page).
+const WEB_LINK_PREFIX: &str = "https://dialog.pm/join/#";
+/// The server whose groups the web links (and the public group names) belong to.
+pub(crate) const WEB_LINK_SERVER: &str = "https://chat.dialog.pm";
 const BLOB_AAD: &[u8] = b"chatapp-invite-blob-v1";
 const INTRO_AAD: &[u8] = b"chatapp-invite-intro-v1";
 
@@ -46,6 +59,9 @@ struct InviteBlob {
     /// The group is a scheduled conference (engine/conferences.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     conference: Option<crate::content::ConferenceMeta>,
+    /// The group is a call link (engine/call_links.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    call_link: Option<crate::content::CallLinkMeta>,
 }
 
 /// The requester introduces themselves to the admins (approval links).
@@ -77,6 +93,18 @@ pub struct InvitePreview {
     pub conversation_id: Option<String>,
     /// The link leads to a scheduled conference.
     pub conference: Option<super::conferences::ConferencePreview>,
+    /// The link leads to a call link (its call rather than a chat).
+    pub call_link: Option<super::call_links::CallLinkPreview>,
+}
+
+/// A public group found by its name ([`Inner::find_public_group`]).
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicGroup {
+    pub name: String,
+    pub group_id: String,
+    pub member_count: i64,
+    /// Its invite link: preview and join with it as with any other.
+    pub link: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -117,11 +145,26 @@ pub fn invite_link(secret: &str) -> String {
     format!("{LINK_PREFIX}{secret}")
 }
 
-/// The secret of a link (also accepted: the bare secret, or the link inside other text).
+/// Whether accounts of `server_url` get web links (https://dialog.pm/join/#...).
+pub(crate) fn web_links_for(server_url: &str) -> bool {
+    server_url.trim_end_matches('/').eq_ignore_ascii_case(WEB_LINK_SERVER)
+}
+
+/// The link of `secret` as an account on `server_url` shares it.
+pub fn invite_link_on(server_url: &str, secret: &str) -> String {
+    if web_links_for(server_url) {
+        format!("{WEB_LINK_PREFIX}{secret}")
+    } else {
+        invite_link(secret)
+    }
+}
+
+/// The secret of a link in any of its forms (`chatapp://join/S`, `dialog://join/S`,
+/// `https://dialog.pm/join/#S`; also the bare secret, or the link inside other text).
 pub fn parse_invite_link(text: &str) -> Result<[u8; 16]> {
     let t = text.trim();
     let candidate = match t.find("join/") {
-        Some(i) => &t[i + 5..],
+        Some(i) => t[i + 5..].trim_start_matches('#'),
         None => t,
     };
     let secret: String = candidate.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
@@ -138,6 +181,14 @@ fn decode_secret(secret: &str) -> Result<[u8; 16]> {
 }
 
 impl Inner {
+    /// The link of `secret` as this account shares it (see the module documentation).
+    pub(super) fn invite_link_of(&self, secret: &str) -> String {
+        match self.session() {
+            Ok(s) => invite_link_on(&s.account.server_url, secret),
+            Err(_) => invite_link(secret),
+        }
+    }
+
     /// Uploads the link's token and blob (creating, resetting or updating the invite).
     pub(super) async fn publish_invite(&self, gid: &str, secret: &str, approval: bool) -> Result<()> {
         let (token, blob_key) = crypto::invite_keys(&decode_secret(secret)?);
@@ -150,6 +201,7 @@ impl Inner {
             avatar: self.current_group_avatar(gid, &key).await,
             group_key: (!approval).then(|| b64(key)),
             conference: g.conference.clone(),
+            call_link: self.call_link_meta(gid),
         };
         let sealed = crypto::aead_seal(&blob_key, &serde_json::to_vec(&blob)?, BLOB_AAD)?;
         let _: serde_json::Value = self
@@ -157,7 +209,84 @@ impl Inner {
             .api
             .put(&format!("/v1/groups/{gid}/invite"), &json!({ "token": b64(token), "approval": approval, "blob": b64(sealed) }))
             .await?;
+        // A public group's name leads to the link: it follows a link that was replaced.
+        if let Some(name) = &g.public_name {
+            if let Err(e) = self.put_public_name(gid, name, secret).await {
+                log::warn!("public group: the name could not follow the new link: {e}");
+            }
+        }
         Ok(())
+    }
+
+    async fn put_public_name(&self, gid: &str, name: &str, secret: &str) -> Result<()> {
+        let secret = decode_secret(secret)?;
+        let _: serde_json::Value = self.session()?.api.put(&format!("/v1/groups/{gid}/public"), &json!({ "name": name, "secret": b64(secret) })).await?;
+        Ok(())
+    }
+
+    /// The web address of the public group `name` (https://dialog.pm/@name), for accounts on
+    /// the server those addresses name.
+    pub(super) fn public_group_link(&self, name: &str) -> Option<String> {
+        let s = self.session().ok()?;
+        web_links_for(&s.account.server_url).then(|| format!("https://dialog.pm/@{name}"))
+    }
+
+    /// Makes the group public under `name` (anyone finds it by that name and joins with its
+    /// invite link, which is turned on if it was off), changes the name, or with None makes
+    /// the group private again (the link stays). Admins. The server learns the link's secret:
+    /// see the server's api/group_names.rs.
+    pub async fn set_group_public(&self, conv_id: &str, name: Option<String>) -> Result<GroupInfo> {
+        let gid = self.require_group_conv(conv_id)?;
+        self.require_admin(&gid)?;
+        if self.is_group_v2(&gid) {
+            return Err(CoreError::new(ErrorCode::Forbidden, "a private group (v2) cannot be made public"));
+        }
+        match name.map(|n| n.trim().trim_start_matches('@').to_ascii_lowercase()).filter(|n| !n.is_empty()) {
+            None => match self.session()?.api.delete::<()>(&format!("/v1/groups/{gid}/public"), None).await {
+                Ok(()) => {}
+                Err(e) if e.code == ErrorCode::NotFound => {}
+                Err(e) => return Err(e),
+            },
+            Some(name) => {
+                self.require_not_ended(&gid)?;
+                let mut g = self.group_row(&gid)?.ok_or_else(|| CoreError::not_found("group"))?;
+                if g.conference.is_some() {
+                    return Err(CoreError::invalid("a conference cannot be made public"));
+                }
+                if self.is_call_link_group(&gid) {
+                    return Err(CoreError::invalid("a call link cannot be made public"));
+                }
+                if !g.invite_on || g.invite_secret.is_none() {
+                    self.set_group_invite(SetInviteRequest { conversation_id: conv_id.to_string(), enabled: true, approval: None, reset: false }).await?;
+                    g = self.group_row(&gid)?.ok_or_else(|| CoreError::not_found("group"))?;
+                }
+                let secret = g.invite_secret.ok_or_else(|| CoreError::internal("no invite link"))?;
+                self.put_public_name(&gid, &name, &secret).await?;
+            }
+        }
+        self.sync_group(&gid, None).await?;
+        self.group_info(conv_id)
+    }
+
+    /// The public group named `name` (with or without "@"), or None. Its link opens the same
+    /// preview and join as any invite link.
+    pub async fn find_public_group(&self, name: &str) -> Result<Option<PublicGroup>> {
+        let name = name.trim().trim_start_matches('@').to_ascii_lowercase();
+        if name.len() < 3 || name.len() > 32 || !name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'.') {
+            return Ok(None);
+        }
+        let res: serde_json::Value = match self.session()?.api.get(&format!("/v1/directory/group/{name}")).await {
+            Ok(v) => v,
+            Err(e) if e.code == ErrorCode::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let secret: [u8; 16] = unb64(res["secret"].as_str().unwrap_or_default())?.try_into().map_err(|_| invalid_link())?;
+        Ok(Some(PublicGroup {
+            name: res["name"].as_str().unwrap_or(&name).to_string(),
+            group_id: res["group_id"].as_str().unwrap_or_default().to_string(),
+            member_count: res["member_count"].as_i64().unwrap_or(0),
+            link: self.invite_link_of(&URL_SAFE_NO_PAD.encode(secret)),
+        }))
     }
 
     /// Re-seals the group metadata with the invite secret (or without it).
@@ -165,7 +294,7 @@ impl Inner {
         let g = self.group_row(gid)?.ok_or_else(|| CoreError::not_found("group"))?;
         let key = self.group_key(gid)?;
         let avatar = self.current_group_avatar(gid, &key).await;
-        let md = crate::content::GroupMetadata { name: g.name, description: g.description, avatar, invite: secret.clone(), conference: g.conference };
+        let md = crate::content::GroupMetadata { name: g.name, description: g.description, avatar, invite: secret.clone(), conference: g.conference, call_link: self.call_link_meta(gid) };
         let _: serde_json::Value = self
             .session()?
             .api
@@ -195,6 +324,7 @@ impl Inner {
                 self.put_invite_secret(&gid, None).await?;
             }
         } else {
+            self.require_not_ended(&gid)?;
             let approval = req.approval.unwrap_or(if g.invite_on { g.invite_approval } else { false });
             let secret = match (&g.invite_secret, req.reset || !g.invite_on) {
                 (Some(s), false) => s.clone(),
@@ -218,6 +348,7 @@ impl Inner {
         let mut blob: InviteBlob = serde_json::from_slice(&plain)?;
         blob.name = crate::sanitize::clean_display_text(&blob.name, 100);
         blob.conference = blob.conference.as_ref().and_then(super::conferences::clean_meta);
+        blob.call_link = blob.call_link.as_ref().and_then(super::call_links::clean_meta);
         if Some(blob.group_id.as_str()) != res["group_id"].as_str() {
             return Err(invalid_link());
         }
@@ -231,8 +362,10 @@ impl Inner {
         let is_member = res["is_member"].as_bool().unwrap_or(false);
         let conversation_id = if is_member { self.conversation_id_for_group(&blob.group_id)? } else { None };
         let member_count = res["member_count"].as_i64().unwrap_or(0);
+        self.note_join_request_state(&blob.group_id, &res)?;
         Ok(InvitePreview {
             conference: blob.conference.as_ref().map(|c| super::conferences::preview_of(c, member_count, now_ms())),
+            call_link: blob.call_link.as_ref().map(|c| super::call_links::preview_of(c, now_ms())),
             group_id: blob.group_id,
             name: blob.name,
             description: blob.description,
@@ -257,6 +390,13 @@ impl Inner {
                 return Err(e);
             }
         }
+        // A call link, until it expires or is deleted (engine/call_links.rs).
+        if let (Some(c), false) = (&blob.call_link, found["is_member"].as_bool().unwrap_or(false)) {
+            if let Some(e) = super::call_links::refusal(c, now_ms()) {
+                return Err(e);
+            }
+        }
+        self.note_join_request_state(&blob.group_id, &found)?;
         let s = self.session()?;
         let intro = Intro { name: self.get_profile()?.name, profile_key: self.profile_key_b64()?, account_id: Some(self.me()?) };
         let intro = crypto::aead_seal(&blob_key, &serde_json::to_vec(&intro)?, INTRO_AAD)?;
@@ -272,13 +412,16 @@ impl Inner {
                 }
                 // The blob's name until the metadata can be read.
                 self.ensure_group_row(&gid)?;
+                // A call link is not listed among the chats from the first moment.
+                self.store_call_link_meta(&gid, blob.call_link.as_ref())?;
                 self.db.borrow().conn.execute(
                     "UPDATE groups SET name = ?2, description = ?3 WHERE group_id = ?1 AND name = ''",
                     params![gid, blob.name, blob.description],
                 )?;
                 // We asked to join: not a pending invite.
                 self.mark_accepted(&self.create_group_conversation(&gid)?)?;
-                self.sync_group(&gid, None).await?;
+                // Joining: the group's rules are what the server has (nothing else to go by).
+                self.sync_group_after_admin(&gid).await?;
                 // Until an admin sends us the attested list, start from the server's (TOFU).
                 if self.attested(&gid).is_none() {
                     self.attest_from_server(&gid)?;
@@ -295,6 +438,7 @@ impl Inner {
             }
             "requested" => {
                 self.db.borrow().kv_set_json(&format!("join_requested:{gid}"), &now_ms())?;
+                self.store_call_link_meta(&gid, blob.call_link.as_ref())?;
             }
             _ => {
                 self.sync_group(&gid, None).await?;
@@ -315,8 +459,24 @@ impl Inner {
             Err(e) if e.code == ErrorCode::NotFound => {}
             Err(e) => return Err(e),
         }
-        self.db.borrow().kv_delete(&format!("join_requested:{group_id}"))?;
+        self.forget_join_request(group_id)
+    }
+
+    /// What the server says of us when a link is looked up: neither in the group nor waiting to
+    /// be let in means a request of ours was turned down (nobody tells the one who asked).
+    fn note_join_request_state(&self, group_id: &str, lookup: &serde_json::Value) -> Result<()> {
+        let waiting = |k: &str| lookup[k].as_bool().unwrap_or(false);
+        if !waiting("is_member") && !waiting("requested") {
+            self.forget_join_request(group_id)?;
+        }
         Ok(())
+    }
+
+    /// We are no longer waiting to be let into the group: neither the request is remembered
+    /// nor the call link its link named when we asked (engine/call_links.rs).
+    fn forget_join_request(&self, group_id: &str) -> Result<()> {
+        self.db.borrow().kv_delete(&format!("join_requested:{group_id}"))?;
+        self.forget_requested_call_link(group_id)
     }
 
     /// Pending requests to join (admins), with the names the requesters gave.
@@ -370,6 +530,7 @@ impl Inner {
     pub async fn approve_join_request(&self, conv_id: &str, account_id: &str) -> Result<GroupInfo> {
         let gid = self.require_group_conv(conv_id)?;
         self.require_admin(&gid)?;
+        self.require_not_ended(&gid)?;
         let _: serde_json::Value =
             self.session()?.api.post(&format!("/v1/groups/{gid}/requests/{account_id}/approve"), &json!({})).await?;
         self.sync_group(&gid, None).await?;
@@ -377,7 +538,11 @@ impl Inner {
         self.attest_added(&gid, &new)?;
         let id = self.broadcast_group_control(&gid, GroupChange::MembersAdded { accounts: new.clone() }, &[])?;
         self.share_profile_key_in_group(&gid, Some(new.clone()))?;
+        self.send_labels_to(&gid, &new)?;
         self.insert_system_message(conv_id, "group_member_added", Some(self.me()?), new, None, Some(format!("grp-{id}")), now_ms())?;
+        // Let in from the lobby of a call in progress (a call link, engine/call_links.rs): they
+        // hear of the call now, so that they join it rather than start another.
+        self.announce_call_to(&gid, account_id).await;
         self.group_info(conv_id)
     }
 
@@ -385,6 +550,8 @@ impl Inner {
         let gid = self.require_group_conv(conv_id)?;
         self.require_admin(&gid)?;
         self.session()?.api.delete::<()>(&format!("/v1/groups/{gid}/requests/{account_id}"), None).await?;
+        // A call link lets them ask again with its next link (engine/call_links.rs).
+        self.note_call_link_denied(&gid, account_id)?;
         self.sync_group(&gid, None).await?;
         self.group_info(conv_id)
     }
@@ -405,6 +572,13 @@ mod tests {
         assert_eq!(parse_invite_link(&format!("Join us: {link} !")).unwrap(), bytes);
         assert_eq!(parse_invite_link(&s).unwrap(), bytes);
         assert!(parse_invite_link("chatapp://join/abc").is_err());
+        // The web form on the official server, and what its page hands to the app.
+        let web = invite_link_on("https://chat.dialog.pm/", &s);
+        assert_eq!(web, format!("https://dialog.pm/join/#{s}"));
+        assert_eq!(parse_invite_link(&web).unwrap(), bytes);
+        assert_eq!(parse_invite_link(&format!("see {web}.")).unwrap(), bytes);
+        assert_eq!(parse_invite_link(&format!("dialog://join/{s}")).unwrap(), bytes);
+        assert_eq!(invite_link_on("https://chat.example.org", &s), link);
         assert!(parse_invite_link("hello").is_err());
         // Token and blob key differ and are stable.
         let (t1, k1) = crypto::invite_keys(&bytes);

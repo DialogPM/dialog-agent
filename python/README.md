@@ -28,4 +28,10 @@ Controlling the agent (`the README of the repository`): `Agent(allowed=[...])`, 
 `send_file(to, path, caption)`, `download(message_id, attachment_id)`,
 `set_commands(to, [("stop", "Stop the task")])`.
 
+Voice calls (`../README.md`): a `{"event": "call", ...}` rings; `answer_call(call_id,
+sample_rate=16000)` returns a `Call` with `read(timeout=)` (about 20 ms of the caller's voice
+as `bytes`, 16-bit little-endian mono; `None` when the call is over), `write(pcm)`, `clear()`,
+`queued_ms()`, `hang_up()`, `wait_connected(timeout=)` and `ended`; `decline_call(call_id)`
+refuses; `place_call(to)` calls someone.
+
 Tests: `python -m unittest discover -s tests` (against a stand-in for the program).
