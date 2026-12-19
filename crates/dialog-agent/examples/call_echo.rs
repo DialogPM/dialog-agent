@@ -34,7 +34,7 @@ async fn echo(call: Call) {
         }
         call.send(&frame);
     }
-    eprintln!("call {}: over ({}), {} frames heard, loudness {:.0}", call.call_id(), call.ended().unwrap_or_default(), frames, (energy / samples.max(1) as f64).sqrt());
+    eprintln!("call {}: over ({}), {} frames heard, loudness {:.0}", call.call_id(), call.ended().map(|r| r.to_string()).unwrap_or_default(), frames, (energy / samples.max(1) as f64).sqrt());
 }
 
 #[tokio::main]
@@ -55,7 +55,7 @@ async fn main() -> Result<(), dialog_agent::Error> {
         match event {
             Event::Call(incoming) => {
                 eprintln!("call {}: ringing, video = {}", incoming.call_id, incoming.video);
-                match agent.answer(&incoming.call_id, CallOptions { sample_rate: RATE }).await {
+                match agent.answer(&incoming.call_id, CallOptions { sample_rate: RATE, ..Default::default() }).await {
                     Ok(call) => {
                         tokio::spawn(echo(call));
                     }

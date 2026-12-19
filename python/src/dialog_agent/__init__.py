@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterator, Optional, Sequence, Union
 
 __all__ = ["Agent", "AgentError", "Call", "Outcome"]
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 
 class AgentError(Exception):

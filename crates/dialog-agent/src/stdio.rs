@@ -8,12 +8,13 @@
 //!          `attachments`), `{"event": "stop", …}`, `{"event": "answer", …}`,
 //!          `{"event": "signed_out"}`; with calls: `{"event": "call", …}`,
 //!          `{"event": "call_connected", "call_id"}`, `{"event": "call_audio", "call_id",
-//!          "pcm"}`, `{"event": "call_ended", "call_id", "reason"}`
+//!          "pcm"}`, `{"event": "call_ended", "call_id", "reason"}`. The library's
+//!          `Event::Connection` is not sent: the protocol keeps its set of events.
 //!
-//! Calls (voice): `call_answer` `{call_id, sample_rate}`, `call_decline` `{call_id}`, `call`
-//! `{to, sample_rate}`, `call_audio` `{call_id, pcm}`, `call_clear`, `call_queued`,
+//! Calls (voice): `call_answer` `{call_id, sample_rate, relay_only?}`, `call_decline` `{call_id}`, `call`
+//! `{to, sample_rate, relay_only?}`, `call_audio` `{call_id, pcm}`, `call_clear`, `call_queued`,
 //! `call_hang_up`. Sound is 16-bit little-endian mono samples at the call's sample rate, in
-//! base64: every `call_audio` event carries about 20 ms of the other side's voice, and a
+//! base64: every `call_audio` event carries 20 ms of the other side's voice, and a
 //! `call_audio` call queues sound of any length to be played to them. A call exists for the
 //! other methods once `call_answer` (or `call`) has returned.
 //!
@@ -95,14 +96,15 @@ async fn call_with(agent: &Agent, method: &str, p: &Value, events: Option<&mpsc:
         "call_answer" | "call" => {
             let options: crate::CallOptions = serde_json::from_value(json!({ "sample_rate": p.get("sample_rate").filter(|r| !r.is_null()).cloned().unwrap_or(json!(16000)) }))
                 .map_err(|e| Error::new("invalid_input", format!("`sample_rate`: {e}")))?;
+            // Optional; programs that do not send it connect as before.
+            let options = crate::CallOptions { relay_only: p["relay_only"].as_bool().unwrap_or(false), ..options };
             let started = if method == "call" { agent.call(&text_param(p, "to")?, options).await? } else { agent.answer(&text_param(p, "call_id")?, options).await? };
             let reply = json!({ "call_id": started.call_id(), "sample_rate": started.sample_rate() });
             if let Some(out) = events {
                 let out = out.clone();
                 tokio::spawn(async move {
                     while let Some(frame) = started.recv().await {
-                        let bytes: Vec<u8> = frame.iter().flat_map(|s| s.to_le_bytes()).collect();
-                        if out.send(json!({ "event": "call_audio", "call_id": started.call_id(), "pcm": BASE64.encode(bytes) })).is_err() {
+                        if out.send(json!({ "event": "call_audio", "call_id": started.call_id(), "pcm": BASE64.encode(crate::pcm_to_le_bytes(&frame)) })).is_err() {
                             break;
                         }
                     }
@@ -124,8 +126,7 @@ async fn call_with(agent: &Agent, method: &str, p: &Value, events: Option<&mpsc:
                     if raw.len() % 2 != 0 {
                         return Err(Error::new("invalid_input", "`pcm` is 16-bit samples: an even number of bytes"));
                     }
-                    let pcm: Vec<i16> = raw.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
-                    active.send(&pcm);
+                    active.send(&crate::pcm_from_le_bytes(&raw));
                 }
                 "call_clear" => active.clear(),
                 "call_hang_up" => active.hang_up().await,
@@ -167,6 +168,11 @@ where
         let (agent, out) = (agent.clone(), out_tx.clone());
         tokio::spawn(async move {
             while let Some(e) = agent.next_event().await {
+                // The protocol's set of events stays as it was: the connection's state is
+                // for programs that link the library.
+                if matches!(e, crate::Event::Connection { .. }) {
+                    continue;
+                }
                 if out.send(serde_json::to_value(&e).unwrap_or(Value::Null)).is_err() {
                     break;
                 }

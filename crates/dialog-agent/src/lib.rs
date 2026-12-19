@@ -51,12 +51,20 @@ pub mod call;
 #[doc(hidden)]
 pub mod media;
 pub mod stdio;
+/// A TURN server for tests only (the TURN client's tests and the test mode's relay).
+#[cfg(all(feature = "calls", any(test, feature = "testing")))]
+pub(crate) mod test_relay;
+#[cfg(feature = "testing")]
+pub mod testing;
+/// The TURN client of calls.
+#[cfg(feature = "calls")]
+mod turn;
 
 #[cfg(feature = "calls")]
-pub use call::{Call, CallOptions, IncomingCall};
+pub use call::{Call, CallOptions, EndReason, IncomingCall};
 
 /// Why a call failed: `code` is stable ("invalid_password", "not_found", "invalid_input",
-/// "network"...), `message` is for people.
+/// "network"...), `message` is for people. [`Error::kind`] gives the code as an enum.
 #[derive(Debug, Clone, Serialize)]
 pub struct Error {
     pub code: String,
@@ -67,6 +75,129 @@ impl Error {
     pub fn new(code: &str, message: impl Into<String>) -> Self {
         Error { code: code.into(), message: message.into() }
     }
+
+    /// The code as an enum, for a program that matches on it; a code this version does not
+    /// know is [`ErrorKind::Other`] (the string is still in `code`).
+    pub fn kind(&self) -> ErrorKind {
+        ErrorKind::from_code(&self.code)
+    }
+}
+
+macro_rules! error_kinds {
+    ($($(#[$doc:meta])* $kind:ident => $code:literal,)*) => {
+        /// The codes of [`Error`]: those of the engine and those of this library. New ones may
+        /// come in later versions, so a `match` needs a `_` arm.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[non_exhaustive]
+        pub enum ErrorKind {
+            $($(#[$doc])* $kind,)*
+            /// A code this version does not know.
+            Other,
+        }
+
+        impl ErrorKind {
+            pub fn from_code(code: &str) -> ErrorKind {
+                match code {
+                    $($code => ErrorKind::$kind,)*
+                    _ => ErrorKind::Other,
+                }
+            }
+
+            /// The code as it is in [`Error::code`]; "other" for [`ErrorKind::Other`].
+            pub fn as_str(&self) -> &'static str {
+                match self {
+                    $(ErrorKind::$kind => $code,)*
+                    ErrorKind::Other => "other",
+                }
+            }
+        }
+    };
+}
+
+error_kinds! {
+    /// The server cannot be reached, or the connection broke.
+    Network => "network",
+    Unauthorized => "unauthorized",
+    InvalidPassword => "invalid_password",
+    InvalidMnemonic => "invalid_mnemonic",
+    NotFound => "not_found",
+    TooManyDevices => "too_many_devices",
+    RegistrationDisabled => "registration_disabled",
+    RateLimited => "rate_limited",
+    Forbidden => "forbidden",
+    InvalidInput => "invalid_input",
+    DifferentServer => "different_server",
+    Conflict => "conflict",
+    Gone => "gone",
+    PayloadTooLarge => "payload_too_large",
+    NotLoggedIn => "not_logged_in",
+    UntrustedIdentity => "untrusted_identity",
+    TotpRequired => "totp_required",
+    InvalidTotp => "invalid_totp",
+    ProfileNameRequired => "profile_name_required",
+    WeakPassword => "weak_password",
+    ApprovalRequired => "approval_required",
+    LoginDenied => "login_denied",
+    Banned => "banned",
+    NoDevices => "no_devices",
+    AccountGone => "account_gone",
+    ConferenceFull => "conference_full",
+    ConferenceEnded => "conference_ended",
+    ConferenceCancelled => "conference_cancelled",
+    ConferenceNotOpen => "conference_not_open",
+    RecordingNotAllowed => "recording_not_allowed",
+    CallLinkEnded => "call_link_ended",
+    AliasLimit => "alias_limit",
+    AssistantKeyRejected => "assistant_key_rejected",
+    AssistantUnreachable => "assistant_unreachable",
+    AssistantBadUrl => "assistant_bad_url",
+    KeystoreUnavailable => "keystore_unavailable",
+    KeyMismatch => "key_mismatch",
+    NotSupported => "not_supported",
+    Internal => "internal",
+    /// Too many calls at once (this library).
+    Busy => "busy",
+    /// A call could not be set up (this library).
+    CallFailed => "call_failed",
+}
+
+impl std::fmt::Display for ErrorKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The connection to the server, as [`Event::Connection`] reports it. The engine reconnects
+/// by itself after `Offline`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum ConnectionState {
+    Connecting,
+    Online,
+    Offline,
+}
+
+impl ConnectionState {
+    /// The engine's word for it ("connecting", "online", "offline").
+    fn parse(s: &str) -> Option<ConnectionState> {
+        match s {
+            "connecting" => Some(ConnectionState::Connecting),
+            "online" => Some(ConnectionState::Online),
+            "offline" => Some(ConnectionState::Offline),
+            _ => None,
+        }
+    }
+}
+
+/// 16-bit samples as little-endian bytes (what a WAV file or most speech services take).
+pub fn pcm_to_le_bytes(pcm: &[i16]) -> Vec<u8> {
+    pcm.iter().flat_map(|s| s.to_le_bytes()).collect()
+}
+
+/// Little-endian bytes as 16-bit samples; an odd last byte is left out.
+pub fn pcm_from_le_bytes(bytes: &[u8]) -> Vec<i16> {
+    bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect()
 }
 
 impl std::fmt::Display for Error {
@@ -417,9 +548,11 @@ fn file_kind(name: &str) -> &'static str {
     }
 }
 
-/// What [`Agent::next_event`] returns.
+/// What [`Agent::next_event`] returns. New kinds of events may come in later versions, so a
+/// `match` needs a `_` arm.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "event", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Event {
     /// Someone wrote to the agent.
     Message(Incoming),
@@ -434,16 +567,15 @@ pub enum Event {
     /// The two devices of a call are connected: sound flows.
     #[cfg(feature = "calls")]
     CallConnected { call_id: String },
-    /// A call is over. `reason`: "hangup" (the agent ended it), "remote_hangup", "failed" (no
-    /// connection, or it was lost); of a call that rang here and was not answered: "missed",
-    /// "cancelled" (the caller gave up), "declined", "answered_elsewhere"; of a call the agent
-    /// placed: "no_answer", "declined", "busy", "unavailable" (calls turned off),
-    /// "need_permission" (the person has not accepted the conversation).
+    /// A call is over; [`EndReason`] says why.
     #[cfg(feature = "calls")]
-    CallEnded { call_id: String, reason: String },
+    CallEnded { call_id: String, reason: EndReason },
     /// The server no longer accepts this sign-in (removed from the account's devices, account
     /// deleted, signed out elsewhere).
     SignedOut,
+    /// The connection to the server changed. Only for programs that link this library: the
+    /// protocol of `dialog-agent run` does not carry it (see [`stdio`]).
+    Connection { state: ConnectionState },
 }
 
 struct Shared {
@@ -458,6 +590,12 @@ struct Shared {
     /// handed out or anything is marked read (`gate`).
     allowed: std::sync::RwLock<Option<HashSet<String>>>,
     gate: tokio::sync::watch::Sender<bool>,
+    /// True once the agent is closed: ends `next_event` and the timers of ringing calls,
+    /// which hold `Shared` (and with it the event sender) and so would never see a closed
+    /// channel.
+    shut: tokio::sync::watch::Sender<bool>,
+    /// The connection to the server, as the engine last reported it.
+    connection: Mutex<ConnectionState>,
     /// Call signals of the engine, for `call::Calls`.
     #[cfg(feature = "calls")]
     call_signals: mpsc::UnboundedSender<Value>,
@@ -471,6 +609,23 @@ impl Shared {
     fn open(&self, allowed: Option<HashSet<String>>) {
         *self.allowed.write().unwrap() = allowed;
         let _ = self.gate.send(true);
+    }
+
+    /// Records the connection's state; an event only when it changed.
+    fn set_connection(&self, state: ConnectionState) {
+        let changed = {
+            let mut c = self.connection.lock().unwrap();
+            std::mem::replace(&mut *c, state) != state
+        };
+        if changed {
+            let _ = self.events.send(Event::Connection { state });
+        }
+    }
+
+    /// Resolves once the agent is closed.
+    pub(crate) async fn until_closed(&self) {
+        let mut rx = self.shut.subscribe();
+        let _ = rx.wait_for(|c| *c).await;
     }
 }
 
@@ -521,6 +676,11 @@ impl EventSink for Sink {
             "logged_out" => {
                 let _ = self.0.events.send(Event::SignedOut);
             }
+            "connection" => {
+                if let Some(state) = payload.as_str().and_then(ConnectionState::parse) {
+                    self.0.set_connection(state);
+                }
+            }
             _ => {}
         }
     }
@@ -551,7 +711,7 @@ struct Started {
 impl Started {
     fn agent(self, data_dir: PathBuf) -> Agent {
         #[cfg(feature = "calls")]
-        let (calls, call_task) = call::Calls::start(self.core.clone(), self.shared.clone(), self.call_signals);
+        let (calls, call_task) = call::Calls::start(call::Link::Core(self.core.clone()), self.shared.clone(), self.call_signals);
         Agent {
             core: self.core,
             shared: self.shared,
@@ -579,6 +739,9 @@ fn start(data_dir: &std::path::Path, server_url: &str, auto_read: bool) -> Resul
         to_read: read_tx,
         allowed: Default::default(),
         gate,
+        shut: tokio::sync::watch::channel(false).0,
+        // What the engine starts with; it reports every change after.
+        connection: Mutex::new(ConnectionState::Offline),
         #[cfg(feature = "calls")]
         call_signals: call_tx,
     });
@@ -677,8 +840,10 @@ impl Agent {
         }
         let agent = started.agent(o.data_dir.clone());
         // Messages that waited on the server arrive right after the connection opens.
+        // (The engine reports every change of its connection to the Sink from its start, so
+        // the state kept there is current.)
         for _ in 0..50 {
-            if dispatch(&agent.core, "get_connection_state", Value::Null).await.ok() == Some(json!("online")) {
+            if agent.connection_state() == ConnectionState::Online {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -955,12 +1120,22 @@ impl Agent {
         self.calls.get(call_id)
     }
 
-    /// The next message, stop, answer or call event. None: the agent was closed. Messages and stops from
+    /// The connection to the server now ([`Event::Connection`] reports each change).
+    pub fn connection_state(&self) -> ConnectionState {
+        *self.shared.connection.lock().unwrap()
+    }
+
+    /// The next message, stop, answer, call or connection event. None: the agent was closed
+    /// (events that came before are handed out first). Messages, stops and calls from
     /// accounts outside `Options.allowed` are left out.
     pub async fn next_event(&self) -> Option<Event> {
         let mut events = self.events.lock().await;
         loop {
-            let e = events.recv().await?;
+            let e = tokio::select! {
+                biased;
+                e = events.recv() => e?,
+                _ = self.shared.until_closed() => events.try_recv().ok()?,
+            };
             let from = match &e {
                 Event::Message(m) => Some(m.from.as_str()),
                 Event::Stop { from, .. } => Some(from.as_str()),
@@ -974,14 +1149,21 @@ impl Agent {
         }
     }
 
-    /// Stops the engine and closes the local data. The account stays signed in on this
-    /// directory: the next [`Agent::connect`] opens it with the password.
+    /// Ends the calls in progress (the other side hears the call end; a call ringing here
+    /// becomes a missed call), stops the agent's tasks and the engine, and closes the local
+    /// data: the same directory can be opened again right away, in this process or another.
+    /// The account stays signed in on this directory: the next [`Agent::connect`] opens it
+    /// with the password. [`Agent::next_event`] returns None from then on. Closing twice does
+    /// nothing more.
     pub async fn close(&self) {
         #[cfg(feature = "calls")]
         {
-            self.calls.close_all().await;
+            // No new call starts ringing; then the ones there are end (their CallEnded
+            // events come before next_event's None).
             self.call_task.abort();
+            self.calls.close_all().await;
         }
+        self.shared.shut.send_replace(true);
         self.reader.abort();
         self.core.shutdown().await;
     }
@@ -1029,6 +1211,100 @@ mod tests {
     fn error_codes_are_snake_case() {
         let e: Error = chat_core::CoreError::new(chat_core::ErrorCode::InvalidPassword, "x").into();
         assert_eq!(e.code, "invalid_password");
+        assert_eq!(e.kind(), ErrorKind::InvalidPassword);
+    }
+
+    /// Every code of the engine has its own kind, with the same word as `Error::code`.
+    #[test]
+    fn every_engine_code_has_a_kind() {
+        use chat_core::ErrorCode as C;
+        // A new code in the engine fails to compile here until it is added below and to
+        // `error_kinds!`.
+        fn listed(c: C) -> bool {
+            match c {
+                C::Network | C::Unauthorized | C::InvalidPassword | C::InvalidMnemonic | C::NotFound | C::TooManyDevices | C::RegistrationDisabled | C::RateLimited | C::Forbidden | C::InvalidInput => true,
+                C::DifferentServer | C::Conflict | C::Gone | C::PayloadTooLarge | C::NotLoggedIn | C::UntrustedIdentity | C::TotpRequired | C::InvalidTotp | C::ProfileNameRequired | C::WeakPassword => true,
+                C::ApprovalRequired | C::LoginDenied | C::Banned | C::NoDevices | C::AccountGone | C::ConferenceFull | C::ConferenceEnded | C::ConferenceCancelled | C::ConferenceNotOpen => true,
+                C::RecordingNotAllowed | C::CallLinkEnded | C::AliasLimit | C::AssistantKeyRejected | C::AssistantUnreachable | C::AssistantBadUrl | C::KeystoreUnavailable | C::KeyMismatch => true,
+                C::NotSupported | C::Internal => true,
+            }
+        }
+        let all = [
+            C::Network, C::Unauthorized, C::InvalidPassword, C::InvalidMnemonic, C::NotFound, C::TooManyDevices, C::RegistrationDisabled, C::RateLimited, C::Forbidden, C::InvalidInput,
+            C::DifferentServer, C::Conflict, C::Gone, C::PayloadTooLarge, C::NotLoggedIn, C::UntrustedIdentity, C::TotpRequired, C::InvalidTotp, C::ProfileNameRequired, C::WeakPassword,
+            C::ApprovalRequired, C::LoginDenied, C::Banned, C::NoDevices, C::AccountGone, C::ConferenceFull, C::ConferenceEnded, C::ConferenceCancelled, C::ConferenceNotOpen,
+            C::RecordingNotAllowed, C::CallLinkEnded, C::AliasLimit, C::AssistantKeyRejected, C::AssistantUnreachable, C::AssistantBadUrl, C::KeystoreUnavailable, C::KeyMismatch,
+            C::NotSupported, C::Internal,
+        ];
+        let mut kinds = HashSet::new();
+        for c in all {
+            assert!(listed(c));
+            let e: Error = chat_core::CoreError::new(c, "x").into();
+            assert_eq!(e.code, c.as_str(), "the engine's own word");
+            let kind = e.kind();
+            assert_ne!(kind, ErrorKind::Other, "{}", e.code);
+            assert_eq!(kind.as_str(), e.code);
+            assert!(kinds.insert(kind), "one kind per code");
+        }
+        // This library's own codes.
+        for (code, kind) in [("busy", ErrorKind::Busy), ("call_failed", ErrorKind::CallFailed), ("not_found", ErrorKind::NotFound), ("not_logged_in", ErrorKind::NotLoggedIn)] {
+            assert_eq!(Error::new(code, "x").kind(), kind);
+            assert_eq!(kind.to_string(), code);
+        }
+        assert_eq!(Error::new("something_new", "x").kind(), ErrorKind::Other);
+        // What the protocol carries does not change.
+        assert_eq!(serde_json::to_value(Error::new("busy", "too many")).unwrap(), json!({"code": "busy", "message": "too many"}));
+    }
+
+    #[test]
+    fn connection_state_and_samples() {
+        assert_eq!(ConnectionState::parse("online"), Some(ConnectionState::Online));
+        assert_eq!(ConnectionState::parse("connecting"), Some(ConnectionState::Connecting));
+        assert_eq!(ConnectionState::parse("offline"), Some(ConnectionState::Offline));
+        assert_eq!(ConnectionState::parse("away"), None);
+        assert_eq!(serde_json::to_value(ConnectionState::Online).unwrap(), json!("online"));
+        // The engine's own state serializes to the words parsed here.
+        for (s, ours) in [(chat_core::ConnState::Connecting, ConnectionState::Connecting), (chat_core::ConnState::Online, ConnectionState::Online), (chat_core::ConnState::Offline, ConnectionState::Offline)] {
+            assert_eq!(serde_json::to_value(s).unwrap().as_str().and_then(ConnectionState::parse), Some(ours));
+        }
+        assert_eq!(serde_json::to_value(Event::Connection { state: ConnectionState::Offline }).unwrap(), json!({"event": "connection", "state": "offline"}));
+        let pcm = [0i16, 1, -1, i16::MAX, i16::MIN, 258];
+        let bytes = pcm_to_le_bytes(&pcm);
+        assert_eq!(&bytes[..6], &[0, 0, 1, 0, 0xff, 0xff]);
+        assert_eq!(&bytes[10..], &[2, 1]);
+        assert_eq!(pcm_from_le_bytes(&bytes), pcm);
+        assert_eq!(pcm_from_le_bytes(&[1, 0, 7]), vec![1], "an odd byte is left out");
+    }
+
+    /// A Sink that reports the connection: an event per change, the state kept for
+    /// `connection_state`.
+    #[test]
+    fn connection_events_of_the_engine() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (to_read, _r) = mpsc::unbounded_channel();
+        #[cfg(feature = "calls")]
+        let (call_signals, _c) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared {
+            events: tx,
+            changed: Notify::new(),
+            closed: Mutex::default(),
+            to_read,
+            allowed: Default::default(),
+            gate: tokio::sync::watch::channel(false).0,
+            shut: tokio::sync::watch::channel(false).0,
+            connection: Mutex::new(ConnectionState::Offline),
+            #[cfg(feature = "calls")]
+            call_signals,
+        });
+        let sink = Sink(shared.clone());
+        sink.emit("connection", json!("connecting"));
+        sink.emit("connection", json!("online"));
+        sink.emit("connection", json!("online"));
+        sink.emit("connection", json!("nonsense"));
+        assert_eq!(rx.try_recv().unwrap(), Event::Connection { state: ConnectionState::Connecting });
+        assert_eq!(rx.try_recv().unwrap(), Event::Connection { state: ConnectionState::Online });
+        assert!(rx.try_recv().is_err(), "no event without a change");
+        assert_eq!(*shared.connection.lock().unwrap(), ConnectionState::Online);
     }
 
     #[test]

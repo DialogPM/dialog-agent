@@ -136,22 +136,22 @@ with Agent() as agent:
 
 **Sound** is raw: 16-bit little-endian mono samples at the `sample_rate` you choose (8000,
 12000, 16000, 24000 or 48000; 16000 by default), with no header. What you read comes in
-pieces of about 20 ms. What you write can have any length: it is queued and played to the
+pieces of exactly 20 ms. What you write can have any length: it is queued and played to the
 other side in real time, so a whole sentence can be written at once; `queued_ms` says how
 much is still to be played and `clear` drops it. While nothing is queued the other side hears
 silence. Sound that is not read is dropped after ten seconds' worth.
 
 | Event | |
 |---|---|
-| `{"event": "call", "call_id", "conversation_id", "from", "video"}` | a call rings. Answer or decline it; left alone it becomes a missed call after a minute. `video`: the caller asked for video (the agent answers with voice only) |
+| `{"event": "call", "call_id", "conversation_id", "from", "from_number", "from_name", "video"}` | a call rings. Answer or decline it; left alone it becomes a missed call after a minute. `from` is the caller's account id; `from_number` their 16-digit number (`null` when unknown), `from_name` their profile name (empty while the agent does not know it: a profile comes with the caller's first message, not with a call). `video`: the caller asked for video (the agent answers with voice only) |
 | `{"event": "call_connected", "call_id"}` | the two devices are connected: sound flows |
 | `{"event": "call_ended", "call_id", "reason"}` | over: `hangup` (the agent ended it), `remote_hangup`, `failed` (no connection, or it was lost); of a call that was not answered: `missed`, `cancelled` (the caller gave up), `declined`, `answered_elsewhere`; of a call the agent placed: `no_answer`, `declined`, `busy`, `unavailable`, `need_permission` |
 
 | | Python | Rust | Protocol |
 |---|---|---|---|
-| answer | `agent.answer_call(call_id, sample_rate=)` | `agent.answer(call_id, CallOptions)` | `call_answer` `{call_id, sample_rate}` |
+| answer | `agent.answer_call(call_id, sample_rate=)` | `agent.answer(call_id, CallOptions)` | `call_answer` `{call_id, sample_rate, relay_only?}` |
 | refuse | `agent.decline_call(call_id)` | `agent.decline(call_id)` | `call_decline` `{call_id}` |
-| call someone | `agent.place_call(to, sample_rate=)` | `agent.call(to, CallOptions)` | `call` `{to, sample_rate}` |
+| call someone | `agent.place_call(to, sample_rate=)` | `agent.call(to, CallOptions)` | `call` `{to, sample_rate, relay_only?}` |
 | hear | `call.read(timeout=)` | `call.recv().await` | `call_audio` events `{call_id, pcm}` (base64) |
 | speak | `call.write(pcm)` | `call.send(&pcm)` | `call_audio` `{call_id, pcm}` (base64) |
 | stop speaking | `call.clear()` | `call.clear()` | `call_clear` `{call_id}` |
@@ -165,12 +165,24 @@ A call the agent places rings for a minute; `wait_connected` (Rust `Call::connec
 whether the person answered. A person who has not accepted the agent's conversation hears
 only its first few calls ring.
 
-**Network.** The agent offers its own address and the one the server's STUN service sees,
-and sends sound over UDP. It has no TURN client of its own: on a network that lets no UDP
-out the call does not connect and ends as `failed` after 30 seconds, and so does a call that
-must go through the relay only (the account's "relay calls" setting, or the server's setting
-for calls with strangers). Behind an ordinary router the call is expected to connect,
-also with a caller on mobile data (through the caller's relay).
+**Network.** The agent offers its own address, the one the server's STUN service sees, and
+a relayed address on the server's TURN service, like the apps. Which STUN and TURN servers
+exist, and the short-lived credential for TURN, come from the server's list (`GET
+/v1/calls/ice`); the agent has no servers of its own. It reaches the TURN server over UDP,
+TCP or TLS (`turns:`, port 443 where the server offers it), whichever answers first, so a
+call also connects on a network that lets no UDP out, and with a caller whose calls go
+through the relay only (their "relay calls" setting, or the server's setting for calls with
+strangers). Finding the addresses takes at most about 1.5 seconds before the call is
+answered or placed; without a TURN server, or when it cannot be reached or refuses the
+credential, the call goes on with the other addresses. The relayed address is released when
+the call ends.
+
+`relay_only` (Rust `CallOptions::relay_only`, protocol `relay_only: true` in `call_answer`
+and `call`; false by default) offers only the relayed address, so the other side never
+learns the agent's address, as the apps' "relay calls" setting does. Without a TURN server
+that gives an address such a call is not answered (`call_failed`, the caller hears it end)
+rather than connected directly. The Python and Node.js libraries do not pass it yet; it can
+be sent through the protocol.
 
 **Building.** Calls are the `calls` feature of the `dialog-agent` crate, on by default. It
 brings in the Opus codec (libopus, built from source: a C compiler and `cmake` are needed)
@@ -178,6 +190,208 @@ and a WebRTC library. `--no-default-features` builds the program without calls.
 
 The Node.js library has no helpers for calls yet; the protocol methods above work through
 `agent.call(method, params)`.
+
+## Rust library
+
+A Rust program can link the `dialog-agent` crate (`crates/dialog-agent`) instead of running
+the `dialog-agent` program: everything runs on the program's own tokio runtime, with no child
+process, no JSON and no base64. Several agents (accounts, each with its own data directory)
+can run in one process. The library's own code reads no environment variables except in
+`Options::from_env` (the engine's HTTP client still follows the usual proxy variables,
+such as `HTTPS_PROXY`).
+
+```toml
+[dependencies]
+dialog-agent = { path = "…/crates/dialog-agent" }                  # with calls
+# dialog-agent = { path = "…", default-features = false }         # without calls (no libopus)
+```
+
+**Building.** Rust 1.94.1 (what the library is built and tested with) and these tools, all
+for code that is built from source during the build:
+
+| | needed for |
+|---|---|
+| a C compiler | everything below |
+| `protoc` (Protocol Buffers compiler) | the end-to-end encryption library generates code from `.proto` files |
+| `perl` and `make` (`nmake` on Windows) | the engine's encrypted SQLite, built with its own OpenSSL |
+| `cmake` 3.16 or newer | calls: libopus (always built from its own source) |
+| `nasm` (Windows only, optional) | calls: aws-lc, the cryptography of the WebRTC connection; without it set `AWS_LC_SYS_PREBUILT_NASM=1` |
+
+Per system:
+
+- **macOS, arm64 and x86_64**: the Xcode Command Line Tools (`xcode-select --install`: clang,
+  make, perl) and `brew install cmake protobuf`. A Mac of either kind builds the other with
+  `rustup target add x86_64-apple-darwin` (or `aarch64-apple-darwin`) and `--target`.
+- **Linux x86_64**: Debian / Ubuntu `apt install build-essential cmake perl protobuf-compiler`;
+  Fedora / RHEL `dnf install gcc make cmake perl-core protobuf-compiler` (OpenSSL's build
+  needs Perl modules that the minimal `perl` package leaves out). glibc; nothing else is
+  linked from the system.
+- **Windows x86_64 (MSVC)**: Visual Studio 2022 or its Build Tools with the "Desktop
+  development with C++" workload (cl, nmake, the Windows SDK), `cmake` on `PATH` (the one
+  Visual Studio installs is on `PATH` only in its developer prompt; or install CMake itself),
+  [Strawberry Perl](https://strawberryperl.com) (OpenSSL's build does not work with the perl
+  of Git for Windows: build from PowerShell or cmd, where Git's perl is not first on `PATH`),
+  `protoc` (`protoc-…-win64.zip` of the Protocol Buffers releases, on `PATH` or named by the
+  `PROTOC` variable), and either NASM on `PATH` or `AWS_LC_SYS_PREBUILT_NASM=1` in the
+  environment.
+
+`--no-default-features` leaves out calls, and with them libopus, aws-lc and the WebRTC
+library (no `cmake`, no NASM); the C compiler, `protoc` and `perl` stay. The library uses no
+system keystore, no signals and no paths of its own outside `data_dir`, so it behaves the same
+on the three systems. `.github/workflows/build.yml` builds and tests it on all four targets.
+
+What a program that answers calls with a voice uses (all in the crate root):
+
+```rust
+// Accounts
+Agent::register(server_url: &str, password: &str, data_dir: impl Into<PathBuf>, name: &str) -> Result<(Agent, Registered)>
+Agent::connect(o: Options) -> Result<Agent>           // first time: number + password; later: password only
+Agent::close(&self)                                   // async; ends calls, stops the engine, closes the data
+Agent::me(&self) -> Result<Account>                   // async
+Agent::connection_state(&self) -> ConnectionState
+Agent::next_event(&self) -> Option<Event>             // async; None once the agent is closed
+
+// Calls
+Agent::answer(&self, call_id: &str, options: CallOptions) -> Result<Call>   // async
+Agent::decline(&self, call_id: &str) -> Result<()>                         // async
+Agent::call(&self, to: &str, options: CallOptions) -> Result<Call>         // async
+Agent::active_call(&self, call_id: &str) -> Option<Call>
+Call::call_id(&self) -> &str
+Call::sample_rate(&self) -> u32
+Call::connected(&self) -> bool                        // async; waits; false: it ended first
+Call::ended(&self) -> Option<EndReason>
+Call::recv(&self) -> Option<Vec<i16>>                 // async; 20 ms of the other side
+Call::send(&self, pcm: &[i16])                        // queued, played in real time
+Call::audio_channels(&self) -> (mpsc::Receiver<Vec<i16>>, mpsc::Sender<Vec<i16>>)
+Call::clear(&self)
+Call::queued_ms(&self) -> u64
+Call::drained(&self)                                  // async; all queued sound was sent
+Call::hang_up(&self)                                  // async
+pcm_to_le_bytes(pcm: &[i16]) -> Vec<u8>
+pcm_from_le_bytes(bytes: &[u8]) -> Vec<i16>
+
+// Types
+Options { server_url, number, password, data_dir, device_name, auto_read, allowed }
+CallOptions { sample_rate, relay_only }               // 8000, 12000, 16000 (default), 24000, 48000; relay_only false
+                                                      // build it as CallOptions { sample_rate: 8000, ..Default::default() }
+IncomingCall { call_id, conversation_id, from, from_number: Option<String>, from_name: String, video }
+Event::Call(IncomingCall) | Event::CallConnected { call_id } | Event::CallEnded { call_id, reason: EndReason }
+    | Event::Connection { state: ConnectionState } | Event::Message(Incoming) | Event::Stop { .. }
+    | Event::Answer(Outcome) | Event::SignedOut
+ConnectionState::{Connecting, Online, Offline}
+EndReason::{Hangup, RemoteHangup, Failed, Missed, Cancelled, Declined, AnsweredElsewhere, NoAnswer, Busy, Unavailable, NeedPermission}
+Error { code: String, message: String }, Error::kind(&self) -> ErrorKind
+ErrorKind::{InvalidPassword, NotFound, InvalidInput, Network, NotLoggedIn, Busy, CallFailed, …, Other}
+```
+
+`Event`, `EndReason`, `ConnectionState` and `ErrorKind` are `#[non_exhaustive]`: a `match`
+needs a `_` arm, and new cases may come in later versions.
+
+**Sound.** Samples are `i16`, mono, at the call's sample rate. Incoming frames are exactly
+20 ms (320 samples at 16000). Byte order matters only where the program turns samples into
+bytes (a file, a speech service): `pcm_to_le_bytes` and `pcm_from_le_bytes` do it as
+little-endian. `Call::audio_channels` gives the two directions as tokio channels, for a
+program that reads in one task and speaks from another; take them once per call and do not
+use `recv` after. What is sent on the channel is queued like `send`; `clear` drops both.
+`drained` returns when everything queued (also through the channel) was handed to the
+network, or the call ended: wait on it before `hang_up` so the last words are heard.
+
+**Connection.** `Event::Connection` comes when the connection to the server changes
+(`Connecting`, `Online`, `Offline`); the engine reconnects by itself. This event is not sent
+over the protocol of `dialog-agent run`.
+
+**Errors.** `Error::kind()` gives the code as an enum; `code` stays the string the protocol
+carries.
+
+**Stopping.** `Agent::close` ends the calls in progress (the other side hears the call end),
+stops the agent's tasks and closes the local data: the same data directory can be opened
+again right away in the same process. A call ringing at that moment becomes a missed call.
+
+`cargo run -p dialog-agent --example aloboss_echo -- SERVER DATA_DIR PASSWORD NUMBER` shows
+all of it with one call: it answers, plays the caller's voice back, drops what is queued when
+the caller pauses, says goodbye with a tone after 30 seconds and hangs up.
+
+### Testing without a server
+
+The cargo feature `testing` (off by default) adds `dialog_agent::testing`: endpoints that call
+each other in memory, for a program's own automated tests. No server, no account, no files,
+no network: only this machine's loopback.
+
+```toml
+[dev-dependencies]
+dialog-agent = { path = "…/crates/dialog-agent", features = ["testing"] }
+```
+
+```rust
+testing::Hub::new() -> Hub                            // Clone; endpoints of one hub call each other
+testing::Hub::with_relay() -> Hub                     // async; with a TURN server of its own on 127.0.0.1
+Hub::relayed_packets(&self) -> u64                    // packets that relay carried (0 without one)
+Hub::endpoint(&self, number: &str, name: &str) -> Endpoint   // inside a tokio runtime
+testing::pair() -> (Endpoint, Endpoint)               // "Person" 1000000000000001, "Agent" 1000000000000002
+Endpoint::account_id(&self) -> &str                   // what the other side sees as IncomingCall.from
+Endpoint::number(&self) -> &str                       // ... as from_number ("" gives None)
+Endpoint::name(&self) -> &str                         // ... as from_name
+Endpoint::call(&self, to: &str, options: CallOptions) -> Result<Call>        // async; to: account id or number
+Endpoint::answer(&self, call_id: &str, options: CallOptions) -> Result<Call> // async
+Endpoint::decline(&self, call_id: &str) -> Result<()>                       // async
+Endpoint::active_call(&self, call_id: &str) -> Option<Call>
+Endpoint::next_event(&self) -> Option<Event>          // async; Call, CallConnected, CallEnded
+Endpoint::connection_state(&self) -> ConnectionState  // always Online
+Endpoint::close(&self)                                // async; as Agent::close
+```
+
+The methods are those of `Agent`, with the same names, and they give the production `Call`,
+`Event`, `IncomingCall` and `EndReason`. Only what the server would carry (offer, answer,
+hangup) goes from one endpoint to the other in memory; the rest is the code that runs in
+production, sound included: a real WebRTC connection with the Opus codec over 127.0.0.1. So
+frames are exactly 20 ms, sound plays in real time, and `queued_ms`, `clear`, `drained` and
+`audio_channels` behave as in a real call; the endings are the real ones (`Hangup` /
+`RemoteHangup`, `Declined` on both sides, `Cancelled` when the caller gives up while it rings,
+`Missed` for a call ringing at an endpoint that closes, `NoAnswer` after a minute). Opus is
+lossy: check what was heard by its frequency or loudness, not sample by sample. Several calls
+can go on at once, each with its own id.
+
+A hub made with `Hub::with_relay()` runs a small TURN server of its own on the loopback (for
+tests only) and gives it to its endpoints as the server's list would: calls with
+`relay_only: true` connect through it, and `relayed_packets` shows they did. On a hub made
+with `Hub::new()` a `relay_only` call cannot be answered (`call_failed`), as with a server
+that has no TURN service.
+
+Not covered: signing in, the server and its delivery of signals, the account's other devices
+(`AnsweredElsewhere`), a person who has calls turned off or has not accepted the conversation,
+NAT, a real STUN or TURN server (TLS to it included), losing the connection and reconnecting
+(`Event::Connection` never comes), messages and requests, and the call history.
+
+The program writes its call handling against a small enum (or trait) of its own, so that the
+same code runs on an `Agent` in production and on an `Endpoint` in its tests:
+
+```rust
+enum Phone { Real(dialog_agent::Agent), Test(dialog_agent::testing::Endpoint) }
+
+impl Phone {
+    async fn next_event(&self) -> Option<Event> {
+        match self { Phone::Real(a) => a.next_event().await, Phone::Test(e) => e.next_event().await }
+    }
+    async fn answer(&self, call_id: &str, o: CallOptions) -> dialog_agent::Result<Call> {
+        match self { Phone::Real(a) => a.answer(call_id, o).await, Phone::Test(e) => e.answer(call_id, o).await }
+    }
+    // decline, call, active_call, close: the same
+}
+
+// In a test:
+let hub = dialog_agent::testing::Hub::new();
+let person = hub.endpoint("1234567812345678", "Ana");
+let phone = Phone::Test(hub.endpoint("1000000000000002", "Agent"));
+tokio::spawn(async move { handle_calls(&phone).await });           // the code under test
+let call = person.call("1000000000000002", CallOptions::default()).await?;
+assert!(call.connected().await);
+call.send(&speech);                                                 // the agent hears it
+let reply = call.recv().await;                                      // 20 ms of what it says
+call.hang_up().await;                                               // it gets RemoteHangup
+```
+
+`crates/dialog-agent/tests/test_mode.rs` is such a test, complete:
+`cargo test -p dialog-agent --features testing --test test_mode`.
 
 ## Sessions
 

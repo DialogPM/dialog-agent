@@ -1,0 +1,111 @@
+name: Build
+
+# Builds and unit-tests the Rust library on the four systems a program that links it runs on,
+# with and without calls and with the test mode, and runs the tests of the Python and Node.js
+# libraries. Written for the layout of this repository: the workspace (crates/chat-core,
+# crates/dialog-agent) at the root, python/, js/ and testing/ beside it.
+#
+# Third-party actions are pinned to commit SHAs (the comment gives the release). Rust comes
+# from rustup (preinstalled on the runners) at the version the library is built with. Every
+# cargo command uses --locked.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.94.1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            shell: bash
+          # An Intel runner, so the tests run on x86_64 and are not only compiled for it.
+          - name: macos-x86_64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            shell: bash
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            shell: pwsh
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            shell: bash
+    name: rust (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      # aws-lc (the cryptography of the calls' WebRTC) has assembly that needs NASM on Windows;
+      # without NASM on the runner, this takes the objects the crate ships already assembled.
+      # Only read when building for Windows x86_64.
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    # pwsh on Windows (matrix.shell): OpenSSL's build (the engine's encrypted SQLite) needs
+    # Strawberry Perl, and bash would find Git's perl first.
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install ${{ env.RUST_TOOLCHAIN }} --profile minimal --component clippy --target ${{ matrix.target }}
+          rustup default ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: ${{ matrix.target }}
+      # libsignal's build scripts generate protobuf code.
+      - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      # cmake builds libopus. The runners have it; this fails early, with a clear message, if not.
+      - name: Build tools
+        run: |
+          cmake --version
+          perl -v
+      - name: Fetch locked crates
+        run: cargo fetch --locked
+      - name: Test (default features, with calls)
+        run: cargo test --locked -p dialog-agent --lib --target ${{ matrix.target }}
+      - name: Test (without calls)
+        run: cargo test --locked -p dialog-agent --lib --no-default-features --target ${{ matrix.target }}
+      # The test mode: two endpoints call each other in memory, the sound over the loopback.
+      - name: Test (test mode)
+        run: cargo test --locked -p dialog-agent --features testing --lib --test test_mode --target ${{ matrix.target }}
+      - name: Doc tests (test mode)
+        run: cargo test --locked -p dialog-agent --features testing --doc --target ${{ matrix.target }}
+      - name: Everything compiles (examples, the program, the end-to-end tests)
+        run: cargo clippy --locked -p dialog-agent --all-targets --features testing --target ${{ matrix.target }}
+
+  python-and-node:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    name: python and node (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@1d0ff469b7ec7b3cb9d8673fde0c81c44821de2a # v4.2.0
+        with:
+          node-version: 22
+      # Both run against testing/fake_agent.py, a stand-in for the program: no build needed.
+      - name: Python
+        working-directory: python
+        run: python3 -m unittest discover -s tests
+      - name: Node.js
+        working-directory: js
+        run: npm test

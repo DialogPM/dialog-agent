@@ -3,12 +3,19 @@
 //!
 //! A call is one-to-one and voice only. Its signaling travels end-to-end encrypted like the
 //! messages (the engine, `engine/calls.rs`); its sound goes over a WebRTC connection this
-//! library runs itself (`media.rs`), encrypted between the two devices.
+//! library runs itself (`media.rs`), encrypted between the two devices. It offers this
+//! machine's address, the one a STUN server sees and a relayed address on a TURN server
+//! (`turn.rs`, over UDP, TCP or TLS), all from the server's list of STUN/TURN servers;
+//! [`CallOptions::relay_only`] offers only the relayed one.
 //!
 //! What the program sees is plain sound: 16-bit mono samples at the rate it chose
-//! ([`CallOptions::sample_rate`]), read with [`Call::recv`] in frames of 20 ms and written
-//! with [`Call::send`] in pieces of any length, which are played in real time one after
-//! another ([`Call::clear`] drops what was not played yet, when the person interrupts).
+//! ([`CallOptions::sample_rate`]), read with [`Call::recv`] in frames of exactly 20 ms and
+//! written with [`Call::send`] in pieces of any length, which are played in real time one
+//! after another ([`Call::clear`] drops what was not played yet, when the person interrupts;
+//! [`Call::drained`] waits until all of it was sent). [`Call::audio_channels`] gives the same
+//! two directions as tokio channels, for a program that hears and speaks in separate tasks.
+//! Samples are `i16` in the machine's own order; [`crate::pcm_to_le_bytes`] and
+//! [`crate::pcm_from_le_bytes`] convert where bytes are needed.
 //!
 //! ```no_run
 //! # async fn demo(agent: dialog_agent::Agent) -> Result<(), dialog_agent::Error> {
@@ -29,6 +36,7 @@
 //! Several calls can go on at once, each with its own [`Call`].
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -54,10 +62,74 @@ const MAX_CALLS: usize = 64;
 pub struct IncomingCall {
     pub call_id: String,
     pub conversation_id: String,
-    /// Account id of the caller.
+    /// Account id of the caller: stable, what `Options.allowed` and the other events use.
     pub from: String,
+    /// The caller's 16-digit account number, as the engine knows it (None when it does not,
+    /// e.g. a bot).
+    #[serde(default)]
+    pub from_number: Option<String>,
+    /// The caller's profile name; empty while the agent does not know it (a profile comes
+    /// with the caller's first message, not with a call).
+    #[serde(default)]
+    pub from_name: String,
     /// The caller asked for a video call. The agent answers with voice only.
     pub video: bool,
+}
+
+/// Why a call ended ([`crate::Event::CallEnded`], [`Call::ended`]). Serialized as the same
+/// snake_case words the protocol of `dialog-agent run` carries ("hangup", "remote_hangup"...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum EndReason {
+    /// The agent ended it ([`Call::hang_up`], or [`crate::Agent::close`]).
+    Hangup,
+    /// The other side ended it.
+    RemoteHangup,
+    /// No connection, or it was lost.
+    Failed,
+    /// Rang here for a minute and was not answered.
+    Missed,
+    /// The caller gave up while it rang here.
+    Cancelled,
+    /// Refused: by the agent ([`crate::Agent::decline`]) or, of a call the agent placed, by
+    /// the person.
+    Declined,
+    /// Answered or refused on another device of the agent's account.
+    AnsweredElsewhere,
+    /// A call the agent placed rang for a minute without an answer.
+    NoAnswer,
+    /// The person is in another call.
+    Busy,
+    /// The person has calls turned off.
+    Unavailable,
+    /// The person has not accepted the agent's conversation.
+    NeedPermission,
+}
+
+impl EndReason {
+    /// The word the protocol uses ("hangup", "remote_hangup"...).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EndReason::Hangup => "hangup",
+            EndReason::RemoteHangup => "remote_hangup",
+            EndReason::Failed => "failed",
+            EndReason::Missed => "missed",
+            EndReason::Cancelled => "cancelled",
+            EndReason::Declined => "declined",
+            EndReason::AnsweredElsewhere => "answered_elsewhere",
+            EndReason::NoAnswer => "no_answer",
+            EndReason::Busy => "busy",
+            EndReason::Unavailable => "unavailable",
+            EndReason::NeedPermission => "need_permission",
+        }
+    }
+}
+
+impl std::fmt::Display for EndReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// How the program wants the sound of a call.
@@ -67,6 +139,12 @@ pub struct CallOptions {
     /// 12000, 16000 (the default), 24000 or 48000.
     #[serde(default = "default_rate")]
     pub sample_rate: u32,
+    /// Connect only through a relay (a TURN server of the server's list), so that the other
+    /// side never learns this machine's addresses; false by default. Without a TURN server, or
+    /// when it cannot be reached or refuses the credential, the call fails (`call_failed`)
+    /// rather than connecting directly, as the apps do with their "relay calls" setting.
+    #[serde(default)]
+    pub relay_only: bool,
 }
 
 fn default_rate() -> u32 {
@@ -75,7 +153,7 @@ fn default_rate() -> u32 {
 
 impl Default for CallOptions {
     fn default() -> Self {
-        CallOptions { sample_rate: default_rate() }
+        CallOptions { sample_rate: default_rate(), relay_only: false }
     }
 }
 
@@ -83,7 +161,7 @@ impl Default for CallOptions {
 enum State {
     Connecting,
     Connected,
-    Ended(String),
+    Ended(EndReason),
 }
 
 struct CallInner {
@@ -122,16 +200,17 @@ impl Call {
         matches!(reached, Ok(State::Connected))
     }
 
-    /// Why the call ended ([`Event::CallEnded`] has the reasons); None while it goes on.
-    pub fn ended(&self) -> Option<String> {
+    /// Why the call ended; None while it goes on.
+    pub fn ended(&self) -> Option<EndReason> {
         match &*self.0.state.borrow() {
-            State::Ended(reason) => Some(reason.clone()),
+            State::Ended(reason) => Some(*reason),
             _ => None,
         }
     }
 
-    /// The next 20 ms of the other side's voice (now and then a packet holds more). None: the
-    /// call is over. Sound that is not read is dropped after ten seconds' worth.
+    /// The next 20 ms of the other side's voice: exactly [`Call::sample_rate`] / 50 samples,
+    /// 16-bit mono. None: the call is over. Sound that is not read is dropped after ten
+    /// seconds' worth.
     pub async fn recv(&self) -> Option<Vec<i16>> {
         self.0.audio.lock().await.recv().await
     }
@@ -145,6 +224,36 @@ impl Call {
         }
     }
 
+    /// The two directions of sound as channels, for a program that hears in one task and
+    /// speaks from another: frames of the other side's voice come out of the receiver (as
+    /// from [`Call::recv`]: 20 ms each, 16-bit mono at the call's rate), and what is sent on
+    /// the sender is queued as by [`Call::send`] (pieces of any length).
+    ///
+    /// Take them once per call, and do not use [`Call::recv`] afterwards: the receiver is fed
+    /// from it, and two readers would split the frames between them. The sender may be cloned
+    /// and taken again. Both end with the call: the receiver yields None, a send fails.
+    /// [`Call::clear`], [`Call::queued_ms`] and [`Call::drained`] count what was sent on the
+    /// channel too.
+    pub fn audio_channels(&self) -> (mpsc::Receiver<Vec<i16>>, mpsc::Sender<Vec<i16>>) {
+        let (tx, rx) = mpsc::channel(media::MAX_UNREAD_FRAMES);
+        let call = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    frame = call.recv() => {
+                        let Some(f) = frame else { break };
+                        if tx.send(f).await.is_err() {
+                            break;
+                        }
+                    }
+                    // The program dropped the receiver: stop taking frames from `recv`.
+                    _ = tx.closed() => break,
+                }
+            }
+        });
+        (rx, self.0.out.sender(self.0.rate))
+    }
+
     /// Drops the queued sound that was not sent yet (the person started to speak).
     pub fn clear(&self) {
         self.0.out.clear();
@@ -155,9 +264,21 @@ impl Call {
         self.0.out.queued() as u64 * 1000 / self.0.rate as u64
     }
 
+    /// Waits until everything queued so far (by [`Call::send`] or on the channel of
+    /// [`Call::audio_channels`]) was handed to the network, or the call ended: wait on it
+    /// before [`Call::hang_up`] so that the last words are heard. Returns at once when nothing
+    /// is queued. Sound queued before the call connects is sent only once it connects.
+    pub async fn drained(&self) {
+        let mut state = self.0.state.clone();
+        tokio::select! {
+            _ = self.0.out.drained() => {}
+            _ = state.wait_for(|s| matches!(s, State::Ended(_))) => {}
+        }
+    }
+
     /// Ends the call.
     pub async fn hang_up(&self) {
-        self.0.calls.finish(&self.0.call_id, "hangup", true).await;
+        self.0.calls.finish(&self.0.call_id, EndReason::Hangup, true).await;
     }
 }
 
@@ -191,11 +312,86 @@ enum Entry {
     Active(Box<Active>),
 }
 
+/// What the calls of an agent are carried by: the engine (signals end-to-end encrypted through
+/// the server, the call history, the conversation list), or, in the test mode, the in-memory
+/// hub of [`crate::testing`]. Everything above it (ringing, answering, the reasons, the sound)
+/// is the same code for both, so a program's tests exercise what runs in production.
+pub(crate) enum Link {
+    Core(Core),
+    #[cfg(feature = "testing")]
+    Memory(crate::testing::Wire),
+}
+
+impl Link {
+    async fn signal(&self, account_id: &str, call_id: &str, kind: &str, data: Value, device: Option<u32>, own: bool) -> Result<()> {
+        match self {
+            Link::Core(core) => dispatch(core, "call_signal", json!({ "account_id": account_id, "call_id": call_id, "kind": kind, "data": data, "target_device": device, "to_own_devices": own }))
+                .await
+                .map(|_| ())
+                .map_err(Error::from),
+            #[cfg(feature = "testing")]
+            Link::Memory(wire) => wire.signal(account_id, call_id, kind, data, own),
+        }
+    }
+
+    async fn record(&self, conversation_id: &str, call_id: &str, caller: &str, status: &str, duration_ms: i64, started_ms: i64) {
+        let Link::Core(core) = self else { return };
+        let r = dispatch(
+            core,
+            "record_call",
+            json!({ "conversation_id": conversation_id, "call_id": call_id, "caller_account_id": caller, "status": status, "duration_ms": duration_ms, "started_at": started_ms, "video": false }),
+        )
+        .await;
+        if let Err(e) = r {
+            log::debug!("call: not recorded: {e}");
+        }
+    }
+
+    /// The agent's own account id.
+    async fn me(&self) -> String {
+        match self {
+            Link::Core(core) => dispatch(core, "get_state", Value::Null).await.ok().and_then(|s| s["account"]["id"].as_str().map(String::from)).unwrap_or_default(),
+            #[cfg(feature = "testing")]
+            Link::Memory(wire) => wire.account_id().to_string(),
+        }
+    }
+
+    /// The caller's 16-digit number and profile name, as the agent's conversation list shows
+    /// them: a program that answers for a person wants a number and a name, not only an id.
+    async fn caller(&self, conversation_id: &str, from: &str) -> (Option<String>, String) {
+        match self {
+            Link::Core(core) => {
+                let _ = from;
+                let conv = dispatch(core, "get_conversation", json!({ "conversation_id": conversation_id })).await.unwrap_or(Value::Null);
+                let from_number = conv["peer_number"].as_str().filter(|n| !n.is_empty()).map(String::from);
+                // Without the caller's profile the title is their number: no name, then.
+                let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
+                let from_name = conv["title"].as_str().filter(|t| from_number.as_deref().is_none_or(|n| digits(t) != digits(n))).unwrap_or_default().to_string();
+                (from_number, from_name)
+            }
+            #[cfg(feature = "testing")]
+            Link::Memory(wire) => wire.identity_of(from),
+        }
+    }
+
+    /// The STUN/TURN list (`GET /v1/calls/ice`) and the address to offer, when it is not the
+    /// machine's own (the test mode keeps its sound on this machine's loopback).
+    async fn media_setup(&self) -> (Value, Option<std::net::IpAddr>) {
+        match self {
+            Link::Core(core) => (dispatch(core, "get_ice_servers", Value::Null).await.unwrap_or(Value::Null), None),
+            #[cfg(feature = "testing")]
+            Link::Memory(wire) => (wire.ice_servers(), Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))),
+        }
+    }
+}
+
 /// The calls of an agent.
 pub(crate) struct Calls {
-    core: Core,
+    link: Link,
     shared: Arc<Shared>,
     table: Mutex<HashMap<String, Entry>>,
+    /// Set by `close_all`: no call is answered or placed from then on.
+    closing: AtomicBool,
 }
 
 fn now_ms() -> i64 {
@@ -213,8 +409,8 @@ fn candidates_of(data: &Value) -> Vec<String> {
 }
 
 impl Calls {
-    pub(crate) fn start(core: Core, shared: Arc<Shared>, mut signals: mpsc::UnboundedReceiver<Value>) -> (Arc<Calls>, tokio::task::JoinHandle<()>) {
-        let calls = Arc::new(Calls { core, shared: shared.clone(), table: Mutex::default() });
+    pub(crate) fn start(link: Link, shared: Arc<Shared>, mut signals: mpsc::UnboundedReceiver<Value>) -> (Arc<Calls>, tokio::task::JoinHandle<()>) {
+        let calls = Arc::new(Calls { link, shared: shared.clone(), table: Mutex::default(), closing: AtomicBool::new(false) });
         let manager = calls.clone();
         let mut gate = shared.gate.subscribe();
         let task = tokio::spawn(async move {
@@ -230,22 +426,11 @@ impl Calls {
     }
 
     async fn signal(&self, account_id: &str, call_id: &str, kind: &str, data: Value, device: Option<u32>, own: bool) -> Result<()> {
-        dispatch(&self.core, "call_signal", json!({ "account_id": account_id, "call_id": call_id, "kind": kind, "data": data, "target_device": device, "to_own_devices": own }))
-            .await
-            .map(|_| ())
-            .map_err(Error::from)
+        self.link.signal(account_id, call_id, kind, data, device, own).await
     }
 
     async fn record(&self, conversation_id: &str, call_id: &str, caller: &str, status: &str, duration_ms: i64, started_ms: i64) {
-        let r = dispatch(
-            &self.core,
-            "record_call",
-            json!({ "conversation_id": conversation_id, "call_id": call_id, "caller_account_id": caller, "status": status, "duration_ms": duration_ms, "started_at": started_ms, "video": false }),
-        )
-        .await;
-        if let Err(e) = r {
-            log::debug!("call: not recorded: {e}");
-        }
+        self.link.record(conversation_id, call_id, caller, status, duration_ms, started_ms).await
     }
 
     fn emit(&self, e: Event) {
@@ -253,7 +438,7 @@ impl Calls {
     }
 
     async fn me(&self) -> String {
-        dispatch(&self.core, "get_state", Value::Null).await.ok().and_then(|s| s["account"]["id"].as_str().map(String::from)).unwrap_or_default()
+        self.link.me().await
     }
 
     /// A call signal from the engine (the payload of its `call_signal` event).
@@ -269,7 +454,7 @@ impl Calls {
                     matches!(t.get(call_id), Some(Entry::Ringing(_))) && t.remove(call_id).is_some()
                 };
                 if was_ringing {
-                    self.emit(Event::CallEnded { call_id: call_id.into(), reason: "answered_elsewhere".into() });
+                    self.emit(Event::CallEnded { call_id: call_id.into(), reason: EndReason::AnsweredElsewhere });
                 }
             }
             return;
@@ -298,11 +483,15 @@ impl Calls {
                     return;
                 }
                 let _ = self.signal(from, call_id, "ringing", Value::Null, Some(device), false).await;
-                self.emit(Event::Call(IncomingCall { call_id: call_id.into(), conversation_id: conversation_id.into(), from: from.into(), video: data["video"] == json!(true) }));
+                let (from_number, from_name) = self.link.caller(conversation_id, from).await;
+                self.emit(Event::Call(IncomingCall { call_id: call_id.into(), conversation_id: conversation_id.into(), from: from.into(), from_number, from_name, video: data["video"] == json!(true) }));
                 let (calls, id) = (self.clone(), call_id.to_string());
                 tokio::spawn(async move {
-                    tokio::time::sleep(RING_TIMEOUT).await;
-                    calls.stop_ringing(&id, "missed").await;
+                    // Closing the agent ends the ringing itself (close_all).
+                    tokio::select! {
+                        _ = tokio::time::sleep(RING_TIMEOUT) => calls.stop_ringing(&id, EndReason::Missed).await,
+                        _ = calls.shared.until_closed() => {}
+                    }
                 });
             }
             "ice" => {
@@ -361,7 +550,7 @@ impl Calls {
             }
             "busy" => {
                 if self.is_unanswered(call_id, from) {
-                    self.finish(call_id, "busy", false).await;
+                    self.finish(call_id, EndReason::Busy, false).await;
                 }
             }
             "hangup" => {
@@ -380,17 +569,17 @@ impl Calls {
                     _ => Is::Other,
                 };
                 match is {
-                    Is::Ringing => self.stop_ringing(call_id, "cancelled").await,
+                    Is::Ringing => self.stop_ringing(call_id, EndReason::Cancelled).await,
                     Is::Unanswered => {
                         let why = match reason {
-                            "declined" => "declined",
-                            "calls_disabled" => "unavailable",
-                            "need_permission" => "need_permission",
-                            _ => "no_answer",
+                            "declined" => EndReason::Declined,
+                            "calls_disabled" => EndReason::Unavailable,
+                            "need_permission" => EndReason::NeedPermission,
+                            _ => EndReason::NoAnswer,
                         };
                         self.finish(call_id, why, false).await;
                     }
-                    Is::Talking => self.finish(call_id, if reason == "failed" { "failed" } else { "remote_hangup" }, false).await,
+                    Is::Talking => self.finish(call_id, if reason == "failed" { EndReason::Failed } else { EndReason::RemoteHangup }, false).await,
                     Is::Other => {}
                 }
             }
@@ -403,7 +592,7 @@ impl Calls {
     }
 
     /// A ringing call that will not be answered here: it becomes a missed call.
-    async fn stop_ringing(&self, call_id: &str, reason: &str) {
+    async fn stop_ringing(&self, call_id: &str, reason: EndReason) {
         let ringing = {
             let mut t = self.table.lock().unwrap();
             match t.get(call_id) {
@@ -416,7 +605,7 @@ impl Calls {
         };
         if let Some(r) = ringing {
             self.record(&r.conversation_id, call_id, &r.from, "missed", 0, now_ms()).await;
-            self.emit(Event::CallEnded { call_id: call_id.into(), reason: reason.into() });
+            self.emit(Event::CallEnded { call_id: call_id.into(), reason });
         }
     }
 
@@ -434,7 +623,7 @@ impl Calls {
         let _ = self.signal(&ringing.from, call_id, "hangup", json!({ "reason": "declined" }), Some(ringing.device), false).await;
         let _ = self.signal("", call_id, "hangup", json!({ "reason": "declined_elsewhere" }), None, true).await;
         self.record(&ringing.conversation_id, call_id, &ringing.from, "declined", 0, now_ms()).await;
-        self.emit(Event::CallEnded { call_id: call_id.into(), reason: "declined".into() });
+        self.emit(Event::CallEnded { call_id: call_id.into(), reason: EndReason::Declined });
         Ok(())
     }
 
@@ -484,7 +673,7 @@ impl Calls {
                     Out::Ended(reason) => {
                         // "closed": whoever closed it has finished the call already.
                         if reason == "failed" {
-                            calls.finish(&id, "failed", true).await;
+                            calls.finish(&id, EndReason::Failed, true).await;
                         }
                         break;
                     }
@@ -508,10 +697,10 @@ impl Calls {
                 _ => return Err(Error::new("not_found", "no such ringing call")),
             }
         };
-        let servers = dispatch(&self.core, "get_ice_servers", Value::Null).await.unwrap_or(Value::Null);
-        let started = media::start(Some(&ringing.offer), options.sample_rate, &servers).await;
-        // The caller may have given up meanwhile.
-        let still = matches!(self.table.lock().unwrap().get(call_id), Some(Entry::Answering));
+        let (servers, host) = self.link.media_setup().await;
+        let started = media::start_with(Some(&ringing.offer), options.sample_rate, &servers, &media::MediaOptions { host, relay_only: options.relay_only }).await;
+        // The caller may have given up meanwhile, or the agent may be closing.
+        let still = matches!(self.table.lock().unwrap().get(call_id), Some(Entry::Answering)) && !self.closing.load(Ordering::SeqCst);
         let m = match started {
             Ok(m) if still => m,
             other => {
@@ -521,7 +710,7 @@ impl Calls {
                 }
                 let _ = self.signal(&ringing.from, call_id, "hangup", json!({ "reason": "failed" }), Some(ringing.device), false).await;
                 self.record(&ringing.conversation_id, call_id, &ringing.from, "failed", 0, now_ms()).await;
-                self.emit(Event::CallEnded { call_id: call_id.into(), reason: "failed".into() });
+                self.emit(Event::CallEnded { call_id: call_id.into(), reason: EndReason::Failed });
                 return Err(Error::new("call_failed", other.err().unwrap_or_else(|| "the caller hung up".into())));
             }
         };
@@ -529,7 +718,7 @@ impl Calls {
         let sdp = m.sdp.clone();
         let call = self.activate(call_id, &ringing.from, Some(ringing.device), &ringing.conversation_id, false, options.sample_rate, m);
         if let Err(e) = self.signal(&ringing.from, call_id, "answer", json!({ "sdp": sdp, "caps": [] }), Some(ringing.device), false).await {
-            self.finish(call_id, "failed", false).await;
+            self.finish(call_id, EndReason::Failed, false).await;
             return Err(e);
         }
         // Other devices of the agent's account stop ringing.
@@ -544,8 +733,12 @@ impl Calls {
         if self.table.lock().unwrap().len() >= MAX_CALLS {
             return Err(Error::new("busy", "too many calls at once"));
         }
-        let servers = dispatch(&self.core, "get_ice_servers", Value::Null).await.unwrap_or(Value::Null);
-        let m = media::start(None, options.sample_rate, &servers).await.map_err(|e| Error::new("call_failed", e))?;
+        let (servers, host) = self.link.media_setup().await;
+        let m = media::start_with(None, options.sample_rate, &servers, &media::MediaOptions { host, relay_only: options.relay_only }).await.map_err(|e| Error::new("call_failed", e))?;
+        if self.closing.load(Ordering::SeqCst) {
+            let _ = m.cmd.send(Cmd::Close);
+            return Err(Error::new("not_logged_in", "the agent is closing"));
+        }
         let call_id = new_call_id();
         let sdp = m.sdp.clone();
         let call = self.activate(&call_id, account_id, None, conversation_id, true, options.sample_rate, m);
@@ -555,9 +748,12 @@ impl Calls {
         }
         let (calls, id) = (self.clone(), call_id);
         tokio::spawn(async move {
-            tokio::time::sleep(RING_TIMEOUT).await;
+            tokio::select! {
+                _ = tokio::time::sleep(RING_TIMEOUT) => {}
+                _ = calls.shared.until_closed() => return,
+            }
             if calls.table.lock().unwrap().get(&id).is_some_and(|e| matches!(e, Entry::Active(a) if a.device.is_none())) {
-                calls.finish(&id, "no_answer", true).await;
+                calls.finish(&id, EndReason::NoAnswer, true).await;
             }
         });
         Ok(call)
@@ -567,7 +763,7 @@ impl Calls {
     fn remove_quietly(&self, call_id: &str) {
         if let Some(Entry::Active(a)) = self.table.lock().unwrap().remove(call_id) {
             let _ = a.cmd.send(Cmd::Close);
-            let _ = a.state.send(State::Ended("failed".into()));
+            let _ = a.state.send(State::Ended(EndReason::Failed));
         }
     }
 
@@ -579,7 +775,7 @@ impl Calls {
     }
 
     /// Ends the call `call_id` (once: later calls do nothing). `notify`: tell the other side.
-    pub(crate) async fn finish(&self, call_id: &str, reason: &str, notify: bool) {
+    pub(crate) async fn finish(&self, call_id: &str, reason: EndReason, notify: bool) {
         let a = {
             let mut t = self.table.lock().unwrap();
             match t.get(call_id) {
@@ -596,7 +792,7 @@ impl Calls {
         if notify {
             // What the apps send: how the call went for us.
             let told = match (talked, a.outgoing, reason) {
-                (_, _, "failed") => "failed",
+                (_, _, EndReason::Failed) => "failed",
                 (true, _, _) => "answered",
                 (false, true, _) => "cancelled",
                 (false, false, _) => "declined",
@@ -605,24 +801,28 @@ impl Calls {
         }
         let status = match (talked, reason) {
             (true, _) => "answered",
-            (false, "busy") => "busy",
-            (false, "declined") => "declined",
-            (false, "unavailable") => "unavailable",
-            (false, "no_answer" | "need_permission") => "missed",
-            (false, "hangup") if a.outgoing => "cancelled",
+            (false, EndReason::Busy) => "busy",
+            (false, EndReason::Declined) => "declined",
+            (false, EndReason::Unavailable) => "unavailable",
+            (false, EndReason::NoAnswer | EndReason::NeedPermission) => "missed",
+            (false, EndReason::Hangup) if a.outgoing => "cancelled",
             _ => "failed",
         };
         let caller = if a.outgoing { self.me().await } else { a.from.clone() };
         self.record(&a.conversation_id, call_id, &caller, status, duration_ms, a.started_ms).await;
-        let _ = a.state.send(State::Ended(reason.into()));
-        self.emit(Event::CallEnded { call_id: call_id.into(), reason: reason.into() });
+        let _ = a.state.send(State::Ended(reason));
+        self.emit(Event::CallEnded { call_id: call_id.into(), reason });
     }
 
-    /// Ends every call (the agent closes).
+    /// Ends every call (the agent closes): those in progress are hung up, those ringing here
+    /// become missed calls, and none is answered or placed after this.
     pub(crate) async fn close_all(&self) {
+        self.closing.store(true, Ordering::SeqCst);
         let ids: Vec<String> = self.table.lock().unwrap().keys().cloned().collect();
         for id in ids {
-            self.finish(&id, "hangup", true).await;
+            // Each does nothing unless the call is in that state.
+            self.stop_ringing(&id, EndReason::Missed).await;
+            self.finish(&id, EndReason::Hangup, true).await;
         }
     }
 }
@@ -639,6 +839,47 @@ mod tests {
         assert_eq!(new_call_id().len(), 32);
         assert_eq!(CallOptions::default().sample_rate, 16000);
         let parsed: CallOptions = serde_json::from_value(json!({})).unwrap();
-        assert_eq!(parsed.sample_rate, 16000);
+        assert_eq!(parsed, CallOptions::default(), "both fields have defaults: older programs' JSON still reads");
+        assert!(!parsed.relay_only);
+        let relay: CallOptions = serde_json::from_value(json!({"sample_rate": 8000, "relay_only": true})).unwrap();
+        assert_eq!((relay.sample_rate, relay.relay_only), (8000, true));
+    }
+
+    /// The reasons are the very words the protocol carried as strings before.
+    #[test]
+    fn end_reasons_as_before() {
+        let all = [
+            (EndReason::Hangup, "hangup"),
+            (EndReason::RemoteHangup, "remote_hangup"),
+            (EndReason::Failed, "failed"),
+            (EndReason::Missed, "missed"),
+            (EndReason::Cancelled, "cancelled"),
+            (EndReason::Declined, "declined"),
+            (EndReason::AnsweredElsewhere, "answered_elsewhere"),
+            (EndReason::NoAnswer, "no_answer"),
+            (EndReason::Busy, "busy"),
+            (EndReason::Unavailable, "unavailable"),
+            (EndReason::NeedPermission, "need_permission"),
+        ];
+        for (reason, word) in all {
+            assert_eq!(serde_json::to_value(reason).unwrap(), json!(word));
+            assert_eq!((reason.as_str(), reason.to_string()), (word, word.to_string()));
+            assert_eq!(serde_json::from_value::<EndReason>(json!(word)).unwrap(), reason);
+            // Byte for byte what stdio wrote when the reason was a String.
+            let line = serde_json::to_string(&Event::CallEnded { call_id: "k1".into(), reason }).unwrap();
+            assert_eq!(line, format!("{{\"event\":\"call_ended\",\"call_id\":\"k1\",\"reason\":\"{word}\"}}"));
+        }
+    }
+
+    #[test]
+    fn incoming_call_as_json() {
+        let c = IncomingCall { call_id: "k".into(), conversation_id: "c".into(), from: "a".into(), from_number: Some("1234567812345678".into()), from_name: "Ana".into(), video: false };
+        assert_eq!(
+            serde_json::to_value(Event::Call(c)).unwrap(),
+            json!({"event": "call", "call_id": "k", "conversation_id": "c", "from": "a", "from_number": "1234567812345678", "from_name": "Ana", "video": false})
+        );
+        // What an older program wrote still reads.
+        let old: IncomingCall = serde_json::from_value(json!({"call_id": "k", "conversation_id": "c", "from": "a", "video": true})).unwrap();
+        assert_eq!((old.from_number, old.from_name.as_str()), (None, ""));
     }
 }

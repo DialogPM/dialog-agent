@@ -812,7 +812,15 @@ async fn the_admin_deletes_an_account_for_good() {
     assert_eq!(sql(&format!("SELECT COUNT(*) FROM devices WHERE account_id = '{b}'")), "1");
 
     assert_eq!(admin_post("/v1/admin/accounts/not-an-id/delete").await, 400);
+    // The day's deleted accounts in the statistics, read from the numbers they leave behind.
+    let gone = |v: &Value| v["days"].as_array().unwrap().last().unwrap()["accounts_deleted"].as_i64().unwrap();
+    let (_, stats_before) = admin_get("/v1/admin/stats?days=2").await;
     assert_eq!(admin_post(&format!("/v1/admin/accounts/{b}/delete")).await, 204);
+    let (_, stats_after) = admin_get("/v1/admin/stats?days=2").await;
+    assert_eq!(gone(&stats_after), gone(&stats_before) + 1, "one more account deleted today");
+    let own = |v: &Value| v["days"].as_array().unwrap().last().unwrap()["accounts_deleted_self"].as_i64().unwrap();
+    assert_eq!(own(&stats_after), own(&stats_before), "the operator's deletion is not the owner's");
+    assert_eq!(stats_after["days"][1]["accounts_deleted_inactive"], stats_before["days"][1]["accounts_deleted_inactive"]);
 
     assert_eq!(admin_get(&format!("/v1/admin/accounts/{b}")).await.0, 404);
     assert_eq!(sql(&format!("SELECT COUNT(*) FROM accounts WHERE id = '{b}'")), "0");
@@ -830,6 +838,11 @@ async fn the_admin_deletes_an_account_for_good() {
     // The other account is untouched.
     assert_eq!(admin_get(&format!("/v1/admin/accounts/{a}")).await.0, 200);
     assert_eq!(sql(&format!("SELECT COUNT(*) FROM devices WHERE account_id = '{a}'")), "1");
+    // An account its owner deletes from the app counts in both figures.
+    kept.core.run(|i| async move { i.delete_account(PASSWORD).await }).await.unwrap();
+    let (_, stats_own) = admin_get("/v1/admin/stats?days=2").await;
+    assert_eq!(own(&stats_own), own(&stats_after) + 1, "deleted by its owner");
+    assert_eq!(gone(&stats_own), gone(&stats_after) + 1);
 }
 
 /// `GET /v1/admin/groups/list` and `/v1/admin/groups/{id}`: each classic group with its creator,

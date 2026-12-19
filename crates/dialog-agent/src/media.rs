@@ -5,10 +5,16 @@
 //! and codes the sound with libopus. What goes in and out of here is plain sound: 16-bit mono
 //! samples at the rate the program asked for, in frames of 20 ms.
 //!
-//! Addresses: the machine's own address, and the one a STUN server sees (the server's list,
-//! `GET /v1/calls/ice`). There is no TURN client here: the call still connects through the
-//! relay of the other side when that side has one, which is what the apps do on networks that
-//! allow nothing else.
+//! Addresses (candidates), all gathered before the description is made, in parallel and for at
+//! most about 1.5 s: the machine's own address, the one a STUN server sees, and a relayed
+//! address on a TURN server (`turn.rs`), reached over UDP, TCP or TLS, so that a call connects
+//! on networks that block UDP or behind NATs nothing else gets through. Which STUN and TURN
+//! servers exist is the server's list (`GET /v1/calls/ice`), with its short-lived credential;
+//! without a TURN server, or when it cannot be reached or refuses the credential, the call goes
+//! on with the other addresses (and through the other side's relay when that side has one).
+//! With [`MediaOptions::relay_only`] only the relayed address is offered, as the apps do with
+//! their "relay calls" setting: the other side never learns ours. A relayed address that comes
+//! after the description was made is not sent later (the agent does not trickle candidates).
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -22,13 +28,15 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::turn;
+
 /// Sound travels in frames this long.
 pub const FRAME_MS: u32 = 20;
 /// Sound waiting to be sent: more than this and the oldest is dropped (a program that writes
 /// faster than real time for a very long time).
 const MAX_QUEUED_MS: u32 = 10 * 60 * 1000;
 /// Received frames the program has not read yet: more than this and new ones are dropped.
-const MAX_UNREAD_FRAMES: usize = 500;
+pub const MAX_UNREAD_FRAMES: usize = 500;
 /// A call that never connects ends after this long.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// A connection that stays down this long is over.
@@ -37,6 +45,9 @@ const DOWN_TIMEOUT: Duration = Duration::from_secs(15);
 const STUN_TIMEOUT: Duration = Duration::from_millis(700);
 /// STUN servers asked at most.
 const MAX_STUN_SERVERS: usize = 2;
+/// How long the TURN server gets to give a relayed address (all its transports together); the
+/// STUN questions run at the same time.
+const RELAY_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// The sample rates Opus takes and gives without resampling.
 pub fn valid_rate(rate: u32) -> bool {
@@ -72,39 +83,181 @@ pub enum Out {
 /// Sound waiting to be sent, shared with the call's handle.
 #[derive(Default)]
 pub struct Outgoing {
-    samples: Mutex<VecDeque<i16>>,
+    q: Mutex<Queue>,
+    /// Wakes `drained` when the queue empties (the last frame went out, a clear, the end).
+    emptied: tokio::sync::Notify,
+}
+
+/// Both ends of the channel of `Call::audio_channels`.
+type Channel = (mpsc::Sender<Vec<i16>>, mpsc::Receiver<Vec<i16>>);
+
+#[derive(Default)]
+struct Queue {
+    samples: VecDeque<i16>,
+    /// A frame was taken and is being encoded and sent (`take` .. `sent`).
+    in_flight: bool,
+    /// The connection is over: nothing more is sent.
+    closed: bool,
+    /// The channel of `Call::audio_channels`, emptied into `samples` under this lock: what
+    /// was sent on it is counted as queued as soon as the sender's `send` returned.
+    channel: Option<Channel>,
+    rate: u32,
+}
+
+impl Queue {
+    fn push(&mut self, pcm: &[i16], rate: u32) {
+        self.samples.extend(pcm.iter().copied());
+        let max = (rate as usize / 1000) * MAX_QUEUED_MS as usize;
+        if self.samples.len() > max {
+            let over = self.samples.len() - max;
+            self.samples.drain(..over);
+        }
+    }
+
+    /// Moves what waits in the channel to the queue.
+    fn absorb(&mut self) {
+        let rate = self.rate;
+        let mut got = Vec::new();
+        if let Some((_, rx)) = &mut self.channel {
+            while let Ok(pcm) = rx.try_recv() {
+                got.push(pcm);
+            }
+        }
+        for pcm in got {
+            self.push(&pcm, rate);
+        }
+    }
+
+    fn drained(&self) -> bool {
+        self.closed || (self.samples.is_empty() && !self.in_flight)
+    }
 }
 
 impl Outgoing {
     pub fn push(&self, pcm: &[i16], rate: u32) {
-        let mut q = self.samples.lock().unwrap();
-        q.extend(pcm.iter().copied());
-        let max = (rate as usize / 1000) * MAX_QUEUED_MS as usize;
-        if q.len() > max {
-            let over = q.len() - max;
-            q.drain(..over);
+        let mut q = self.q.lock().unwrap();
+        if q.closed {
+            return;
         }
+        q.absorb();
+        q.push(pcm, rate);
+    }
+
+    /// A sender whose sound is queued as by `push` (one channel per connection; every call
+    /// returns a clone of the same sender). Once the connection is over, sending fails.
+    pub fn sender(&self, rate: u32) -> mpsc::Sender<Vec<i16>> {
+        let mut q = self.q.lock().unwrap();
+        q.rate = rate;
+        if let Some((tx, _)) = &q.channel {
+            return tx.clone();
+        }
+        let (tx, rx) = mpsc::channel(MAX_UNREAD_FRAMES);
+        if !q.closed {
+            q.channel = Some((tx.clone(), rx));
+        }
+        tx
     }
 
     pub fn clear(&self) {
-        self.samples.lock().unwrap().clear();
+        let mut q = self.q.lock().unwrap();
+        q.absorb();
+        q.samples.clear();
+        if q.drained() {
+            self.emptied.notify_waiters();
+        }
     }
 
     /// Samples waiting.
     pub fn queued(&self) -> usize {
-        self.samples.lock().unwrap().len()
+        let mut q = self.q.lock().unwrap();
+        q.absorb();
+        q.samples.len()
     }
 
-    /// One whole frame, or the rest padded with silence; None when nothing waits.
+    /// Resolves when nothing waits and the last frame taken was sent, or the connection is
+    /// over.
+    pub async fn drained(&self) {
+        loop {
+            let emptied = self.emptied.notified();
+            tokio::pin!(emptied);
+            emptied.as_mut().enable();
+            {
+                let mut q = self.q.lock().unwrap();
+                q.absorb();
+                if q.drained() {
+                    return;
+                }
+            }
+            emptied.await;
+        }
+    }
+
+    /// The connection is over: what waits is dropped, senders on the channel fail, and
+    /// `drained` returns.
+    fn close(&self) {
+        let mut q = self.q.lock().unwrap();
+        q.closed = true;
+        q.channel = None;
+        q.samples.clear();
+        q.in_flight = false;
+        self.emptied.notify_waiters();
+    }
+
+    /// One whole frame, or the rest padded with silence; None when nothing waits. A frame
+    /// taken is in flight until `sent`.
     fn take(&self, n: usize) -> Option<Vec<i16>> {
-        let mut q = self.samples.lock().unwrap();
-        if q.is_empty() {
+        let mut q = self.q.lock().unwrap();
+        q.absorb();
+        if q.samples.is_empty() || q.closed {
             return None;
         }
-        let have = q.len().min(n);
-        let mut frame: Vec<i16> = q.drain(..have).collect();
+        let have = q.samples.len().min(n);
+        let mut frame: Vec<i16> = q.samples.drain(..have).collect();
         frame.resize(n, 0);
+        q.in_flight = true;
         Some(frame)
+    }
+
+    /// The frame `take` gave was handed to the network (or dropped).
+    fn sent(&self) {
+        let mut q = self.q.lock().unwrap();
+        q.in_flight = false;
+        if q.drained() {
+            self.emptied.notify_waiters();
+        }
+    }
+}
+
+/// Decoded sound cut into frames of exactly 20 ms: a packet may hold 10, 40 or 60 ms, and a
+/// program that feeds a speech recognizer wants frames of one size.
+pub struct Rechunk {
+    n: usize,
+    rest: Vec<i16>,
+}
+
+impl Rechunk {
+    pub fn new(rate: u32) -> Self {
+        Rechunk { n: frame_samples(rate), rest: Vec::new() }
+    }
+
+    /// The whole frames `pcm` completes; what is left waits for the next packet.
+    pub fn push(&mut self, pcm: &[i16]) -> Vec<Vec<i16>> {
+        let mut out = Vec::new();
+        let mut pcm = pcm;
+        if !self.rest.is_empty() {
+            let need = self.n - self.rest.len();
+            let take = need.min(pcm.len());
+            self.rest.extend_from_slice(&pcm[..take]);
+            pcm = &pcm[take..];
+            if self.rest.len() < self.n {
+                return out;
+            }
+            out.push(std::mem::take(&mut self.rest));
+        }
+        let mut chunks = pcm.chunks_exact(self.n);
+        out.extend(chunks.by_ref().map(<[i16]>::to_vec));
+        self.rest.extend_from_slice(chunks.remainder());
+        out
     }
 }
 
@@ -193,7 +346,9 @@ async fn reflexive(socket: &UdpSocket, server: SocketAddr) -> Option<SocketAddr>
     let mut buf = [0u8; 512];
     tokio::time::timeout(STUN_TIMEOUT, async {
         loop {
-            let (n, from) = socket.recv_from(&mut buf).await.ok()?;
+            // On Windows a receive fails with "connection reset" when an earlier send got an
+            // ICMP "port unreachable" back; that says nothing of this answer: keep waiting.
+            let Ok((n, from)) = socket.recv_from(&mut buf).await else { continue };
             if from == server {
                 if let Some(a) = stun_mapped_address(&buf[..n], &id) {
                     return Some(a);
@@ -206,6 +361,15 @@ async fn reflexive(socket: &UdpSocket, server: SocketAddr) -> Option<SocketAddr>
     .flatten()
 }
 
+/// The next packet a peer sent to our relayed address; never resolves without a relay. None:
+/// the TURN client stopped.
+async fn relayed(relay: &mut Option<turn::Relay>) -> Option<(SocketAddr, Vec<u8>)> {
+    match relay {
+        Some(r) => r.rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 fn opus_error(e: opus::Error) -> String {
     format!("opus: {e}")
 }
@@ -213,31 +377,82 @@ fn opus_error(e: opus::Error) -> String {
 /// Starts a connection. With `offer` it answers that offer; without, it makes one (answered
 /// later with [`Cmd::Answer`]). `ice_servers` is the reply of `GET /v1/calls/ice`.
 pub async fn start(offer: Option<&str>, rate: u32, ice_servers: &serde_json::Value) -> Result<Media, String> {
+    start_at(offer, rate, ice_servers, None).await
+}
+
+/// [`start`], offering `host` as our address instead of the machine's own (the test mode of
+/// [`crate::testing`] keeps its sound on the loopback: no network, no firewall prompt).
+pub async fn start_at(offer: Option<&str>, rate: u32, ice_servers: &serde_json::Value, host: Option<IpAddr>) -> Result<Media, String> {
+    start_with(offer, rate, ice_servers, &MediaOptions { host, relay_only: false }).await
+}
+
+/// How a connection gathers its addresses.
+#[derive(Debug, Clone, Default)]
+pub struct MediaOptions {
+    /// Offered as our address instead of the machine's own (see [`start_at`]).
+    pub host: Option<IpAddr>,
+    /// Offer only the relayed address of a TURN server of the list; without one the connection
+    /// is not started (an error), rather than revealing our address.
+    pub relay_only: bool,
+}
+
+/// [`start`] with [`MediaOptions`].
+pub async fn start_with(offer: Option<&str>, rate: u32, ice_servers: &serde_json::Value, options: &MediaOptions) -> Result<Media, String> {
     if !valid_rate(rate) {
         return Err("the sample rate is one of 8000, 12000, 16000, 24000, 48000".into());
     }
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.map_err(|e| format!("no UDP socket: {e}"))?;
     let port = socket.local_addr().map_err(|e| e.to_string())?.port();
-    let mut stun = Vec::new();
-    for host in stun_hosts(ice_servers).into_iter().take(MAX_STUN_SERVERS) {
-        if let Ok(Ok(mut found)) = tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host(host)).await {
-            if let Some(a) = found.find(SocketAddr::is_ipv4) {
-                stun.push(a);
-            }
+    let relay_only = options.relay_only;
+    // The relayed address and our own ones at the same time: the slowest bounds the wait.
+    let relayed = turn::gather(turn::turn_servers(ice_servers), RELAY_TIMEOUT, turn::default_roots());
+    let direct = async {
+        if relay_only {
+            return (None, None);
         }
-    }
-    let local = SocketAddr::new(local_ip(stun.first().copied()), port);
-    let mut rtc = Rtc::builder().clear_codecs().enable_opus(true, false).build(Instant::now());
-    rtc.add_local_candidate(Candidate::host(local, "udp").map_err(|e| e.to_string())?);
-    for server in stun {
-        if let Some(seen) = reflexive(&socket, server).await {
-            if seen != local {
-                if let Ok(c) = Candidate::server_reflexive(seen, local, "udp") {
-                    rtc.add_local_candidate(c);
+        let mut stun = Vec::new();
+        for host in stun_hosts(ice_servers).into_iter().take(MAX_STUN_SERVERS) {
+            if let Ok(Ok(mut found)) = tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host(host)).await {
+                if let Some(a) = found.find(SocketAddr::is_ipv4) {
+                    stun.push(a);
                 }
             }
-            break;
         }
+        let local = SocketAddr::new(options.host.unwrap_or_else(|| local_ip(stun.first().copied())), port);
+        let mut seen = None;
+        for server in stun {
+            if let Some(a) = reflexive(&socket, server).await {
+                seen = Some(a).filter(|a| *a != local);
+                break;
+            }
+        }
+        (Some(local), seen)
+    };
+    let (relay, (host_addr, reflexive_addr)) = tokio::join!(relayed, direct);
+    let mut rtc = Rtc::builder().clear_codecs().enable_opus(true, false).build(Instant::now());
+    if let Some(local) = host_addr {
+        rtc.add_local_candidate(Candidate::host(local, "udp").map_err(|e| e.to_string())?);
+        if let Some(c) = reflexive_addr.and_then(|seen| Candidate::server_reflexive(seen, local, "udp").ok()) {
+            rtc.add_local_candidate(c);
+        }
+    }
+    // What str0m knows the socket as: our host address, or (relay only) one nothing comes to.
+    let local = host_addr.unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+    let relay = match relay {
+        Some(r) => match Candidate::relayed(r.addr, r.local, "udp") {
+            Ok(c) => {
+                rtc.add_local_candidate(c);
+                Some(r)
+            }
+            Err(e) => {
+                log::debug!("call: the relayed address is not usable: {e}");
+                None
+            }
+        },
+        None => None,
+    };
+    if relay_only && relay.is_none() {
+        return Err("relay only: no TURN server of the list gave a relayed address".into());
     }
     // The audio section: of our offer here; of the other side's offer when the connection
     // reports it (`MediaAdded`).
@@ -259,7 +474,8 @@ pub async fn start(offer: Option<&str>, rate: u32, ice_servers: &serde_json::Val
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = mpsc::channel(MAX_UNREAD_FRAMES);
     let out = Arc::new(Outgoing::default());
-    let session = Session { rtc, socket, local, rate, encoder, decoder, out: out.clone(), events: event_tx, pending, mid, connected: false, sent_frames: 0 };
+    let relayed_addr = relay.as_ref().map(|r| r.addr);
+    let session = Session { rtc, socket, local, relay, relayed_addr, rate, encoder, decoder, out: out.clone(), events: event_tx, pending, mid, connected: false, sent_frames: 0, rechunk: Rechunk::new(rate) };
     tokio::spawn(session.run(cmd_rx));
     Ok(Media { cmd: cmd_tx, out, events: event_rx, sdp })
 }
@@ -269,6 +485,10 @@ struct Session {
     socket: UdpSocket,
     /// The address of our host candidate: what `str0m` knows the socket as.
     local: SocketAddr,
+    /// The relayed address, while the TURN client runs; dropping it releases the allocation.
+    relay: Option<turn::Relay>,
+    /// The relayed address offered, which stays a candidate after the client stopped.
+    relayed_addr: Option<SocketAddr>,
     rate: u32,
     encoder: opus::Encoder,
     decoder: opus::Decoder,
@@ -280,6 +500,7 @@ struct Session {
     mid: Option<Mid>,
     connected: bool,
     sent_frames: u64,
+    rechunk: Rechunk,
 }
 
 impl Session {
@@ -295,7 +516,17 @@ impl Session {
                 match self.rtc.poll_output() {
                     Ok(Output::Timeout(t)) => break t,
                     Ok(Output::Transmit(t)) => {
-                        let _ = self.socket.send_to(&t.contents, t.destination).await;
+                        if Some(t.source) == self.relayed_addr {
+                            // From the relayed address: through the TURN server, never from our
+                            // own socket (relay only must not reveal our address), also once the
+                            // TURN client stopped. A full queue drops the packet, as a full
+                            // network would.
+                            if let Some(r) = &self.relay {
+                                let _ = r.tx.try_send((t.destination, t.contents.into()));
+                            }
+                        } else {
+                            let _ = self.socket.send_to(&t.contents, t.destination).await;
+                        }
                     }
                     Ok(Output::Event(e)) => self.on_event(e, &mut down_since),
                     Err(e) => {
@@ -332,6 +563,21 @@ impl Session {
                         }
                     }
                 }
+                got = relayed(&mut self.relay) => match got {
+                    Some((source, data)) => {
+                        if let (Ok(contents), Some(r)) = (data.as_slice().try_into(), &self.relay) {
+                            let input = Input::Receive(Instant::now(), Receive { proto: Protocol::Udp, source, destination: r.addr, contents });
+                            if self.rtc.accepts(&input) {
+                                if let Err(e) = self.rtc.handle_input(input) {
+                                    log::debug!("call: packet refused: {e}");
+                                }
+                            }
+                        }
+                    }
+                    // The TURN client stopped (connection lost, allocation expired): the
+                    // other addresses may still carry the call.
+                    None => self.relay = None,
+                },
                 cmd = cmds.recv() => match cmd {
                     None | Some(Cmd::Close) => break "closed",
                     Some(Cmd::Ice(candidates)) => {
@@ -375,6 +621,7 @@ impl Session {
             }
         };
         self.rtc.disconnect();
+        self.out.close();
         let _ = self.events.send(Out::Ended(reason)).await;
     }
 
@@ -399,9 +646,10 @@ impl Session {
                 let mut pcm = vec![0i16; frame_samples(self.rate) * 6];
                 match self.decoder.decode(&d.data, &mut pcm, false) {
                     Ok(n) => {
-                        pcm.truncate(n);
                         // A program that does not read loses the newest sound, not the call.
-                        let _ = self.events.try_send(Out::Audio(pcm));
+                        for frame in self.rechunk.push(&pcm[..n]) {
+                            let _ = self.events.try_send(Out::Audio(frame));
+                        }
                     }
                     Err(e) => log::debug!("call: a packet could not be decoded: {e}"),
                 }
@@ -413,14 +661,29 @@ impl Session {
     /// Sends the next 20 ms: what the program queued, or silence, so that the other side's
     /// player has a steady stream. Before the connection is up everything waits.
     fn send_frame(&mut self, now: Instant) {
-        if !self.connected {
+        // What the program sent on the channel joins the queue even before the connection
+        // is up, so that its sends do not wait on a full channel.
+        self.out.q.lock().unwrap().absorb();
+        if !self.connected || self.mid.is_none() {
             return;
         }
-        let Some(mid) = self.mid else { return };
         let n = frame_samples(self.rate);
-        let pcm = self.out.take(n).unwrap_or_else(|| vec![0i16; n]);
+        let (pcm, queued) = match self.out.take(n) {
+            Some(pcm) => (pcm, true),
+            None => (vec![0i16; n], false),
+        };
+        self.write_frame(now, &pcm);
+        // Handed to the connection (or dropped): `drained` may now return.
+        if queued {
+            self.out.sent();
+        }
+    }
+
+    /// Encodes one frame and hands it to the connection.
+    fn write_frame(&mut self, now: Instant, pcm: &[i16]) {
+        let Some(mid) = self.mid else { return };
         let mut packet = [0u8; 1500];
-        let len = match self.encoder.encode(&pcm, &mut packet) {
+        let len = match self.encoder.encode(pcm, &mut packet) {
             Ok(len) => len,
             Err(e) => {
                 log::debug!("call: a frame could not be encoded: {e}");
@@ -497,6 +760,97 @@ mod tests {
         assert_eq!(out.queued(), 0);
     }
 
+    /// Packets of 10, 20, 40 and 60 ms come out as frames of exactly 20 ms, in order.
+    #[test]
+    fn received_sound_in_frames_of_20_ms() {
+        let mut r = Rechunk::new(16000);
+        let mut counter = 0i16;
+        let mut packet = |ms: usize| -> Vec<i16> {
+            (0..ms * 16)
+                .map(|_| {
+                    counter = counter.wrapping_add(1);
+                    counter
+                })
+                .collect()
+        };
+        let mut frames = Vec::new();
+        frames.extend(r.push(&packet(10)));
+        assert!(frames.is_empty(), "half a frame waits");
+        frames.extend(r.push(&packet(20)));
+        frames.extend(r.push(&packet(40)));
+        frames.extend(r.push(&packet(60)));
+        frames.extend(r.push(&packet(10)));
+        frames.extend(r.push(&[]));
+        assert_eq!(frames.len(), 7, "140 ms");
+        assert!(frames.iter().all(|f| f.len() == 320));
+        let flat: Vec<i16> = frames.concat();
+        assert!(flat.windows(2).all(|w| w[1] == w[0].wrapping_add(1)), "nothing lost or reordered");
+        let mut r = Rechunk::new(8000);
+        assert_eq!(r.push(&[1i16; 50]).len(), 0);
+        let out = r.push(&[2i16; 300]);
+        assert_eq!((out.len(), out[0][49], out[0][50], out[1].len()), (2, 1, 2, 160));
+    }
+
+    /// `drained` waits for the queue to empty and the last frame to be sent; a clear or the
+    /// end of the connection releases it too; sound sent on the channel counts as queued.
+    #[tokio::test]
+    async fn drained_after_the_last_frame() {
+        let out = Arc::new(Outgoing::default());
+        tokio::time::timeout(Duration::from_millis(100), out.drained()).await.expect("nothing queued: at once");
+        out.push(&[3i16; 200], 8000);
+        let waiting = tokio::spawn({
+            let out = out.clone();
+            async move { out.drained().await }
+        });
+        tokio::task::yield_now().await;
+        let _first = out.take(160).unwrap();
+        out.sent();
+        let _last = out.take(160).unwrap();
+        assert!(!waiting.is_finished(), "the last frame is taken but not sent yet");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiting.is_finished());
+        out.sent();
+        tokio::time::timeout(Duration::from_secs(1), waiting).await.expect("drained once sent").unwrap();
+
+        // A clear.
+        out.push(&[3i16; 1000], 8000);
+        let waiting = tokio::spawn({
+            let out = out.clone();
+            async move { out.drained().await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiting.is_finished());
+        out.clear();
+        tokio::time::timeout(Duration::from_secs(1), waiting).await.expect("drained after a clear").unwrap();
+
+        // The channel: what was sent is queued, counted, cleared and drained like the rest.
+        let tx = out.sender(8000);
+        tx.send(vec![4i16; 400]).await.unwrap();
+        out.sender(8000).send(vec![5i16; 400]).await.unwrap();
+        assert_eq!(out.queued(), 800);
+        assert!(tokio::time::timeout(Duration::from_millis(50), out.drained()).await.is_err(), "not drained while it waits");
+        assert_eq!(out.take(160).unwrap(), vec![4i16; 160]);
+        out.sent();
+        tx.send(vec![6i16; 10]).await.unwrap();
+        out.clear();
+        assert_eq!(out.queued(), 0);
+        tokio::time::timeout(Duration::from_millis(100), out.drained()).await.expect("cleared");
+
+        // The end of the connection.
+        tx.send(vec![7i16; 1000]).await.unwrap();
+        let waiting = tokio::spawn({
+            let out = out.clone();
+            async move { out.drained().await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiting.is_finished());
+        out.close();
+        tokio::time::timeout(Duration::from_secs(1), waiting).await.expect("drained at the end").unwrap();
+        assert!(tx.send(vec![1]).await.is_err(), "nothing is taken after the end");
+        out.push(&[1i16; 10], 8000);
+        assert_eq!(out.queued(), 0);
+    }
+
     /// A tone of `hz` at `rate`, `ms` long.
     fn tone(hz: f32, rate: u32, ms: u32) -> Vec<i16> {
         (0..rate * ms / 1000).map(|i| ((i as f32 * hz * std::f32::consts::TAU / rate as f32).sin() * 12000.0) as i16).collect()
@@ -562,5 +916,98 @@ mod tests {
                 None => panic!("no end"),
             }
         }
+    }
+
+    async fn ended(m: &mut Media) {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), m.events.recv()).await.unwrap() {
+                Some(Out::Ended(_)) | None => return,
+                Some(_) => {}
+            }
+        }
+    }
+
+    const LOOPBACK: Option<IpAddr> = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+    /// Our candidates in a description, by type.
+    fn candidate_types(sdp: &str) -> Vec<&str> {
+        sdp.lines().filter(|l| l.starts_with("a=candidate:")).filter_map(|l| l.split(" typ ").nth(1)?.split(' ').next()).collect()
+    }
+
+    /// One end offers only a relayed address on a TURN server (UDP to it, or TCP only); the
+    /// other end, with no TURN server, only its own: all sound goes through the relay.
+    async fn through_the_relay(tcp_only: bool) {
+        let turn = crate::test_relay::TestRelay::start("agent", "secret").await;
+        let list = if tcp_only { turn.ice_servers_tcp("secret") } else { turn.ice_servers("secret") };
+        let relayed = MediaOptions { host: LOOPBACK, relay_only: true };
+        let started = Instant::now();
+        let mut caller = start_with(None, 16000, &list, &relayed).await.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(1000), "a reachable relay is quick: {:?}", started.elapsed());
+        assert_eq!(candidate_types(&caller.sdp), vec!["relay"], "nothing but the relay is offered:\n{}", caller.sdp);
+        let own = local_ip(None);
+        assert!(own.is_loopback() || !caller.sdp.contains(&format!(" {own} ")), "our address is not in another attribute either");
+        let mut callee = start_with(Some(&caller.sdp), 8000, &json!({}), &MediaOptions { host: LOOPBACK, relay_only: false }).await.unwrap();
+        caller.cmd.send(Cmd::Answer(callee.sdp.clone())).ok().unwrap();
+        caller.out.push(&tone(440.0, 16000, 3000), 16000);
+        callee.out.push(&tone(1000.0, 8000, 3000), 8000);
+        let at_callee = sound(&mut callee, 1500, 8000).await;
+        let at_caller = sound(&mut caller, 1500, 16000).await;
+        assert!(share_at(&at_callee[4000..], 440.0, 8000) > 0.5, "the callee hears 440 Hz");
+        assert!(share_at(&at_caller[8000..], 1000.0, 16000) > 0.5, "the caller hears 1000 Hz");
+        assert!(turn.relayed_packets() > 100, "through the relay: {}", turn.relayed_packets());
+        assert_eq!(turn.active(), 1);
+        caller.cmd.send(Cmd::Close).ok().unwrap();
+        callee.cmd.send(Cmd::Close).ok().unwrap();
+        ended(&mut caller).await;
+        // The end of the call releases the relayed address.
+        for _ in 0..50 {
+            if turn.active() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(turn.active(), 0, "released");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relay_only_over_udp_to_the_turn_server() {
+        through_the_relay(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relay_only_over_tcp_to_the_turn_server() {
+        through_the_relay(true).await;
+    }
+
+    /// A TURN server that refuses the credential: a call that may connect directly does so,
+    /// without waiting for the relay; a relay-only call does not start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refused_credential_falls_back_to_direct() {
+        let turn = crate::test_relay::TestRelay::start("agent", "secret").await;
+        let wrong = turn.ice_servers("not-the-secret");
+        let err = start_with(None, 16000, &wrong, &MediaOptions { host: LOOPBACK, relay_only: true }).await.err().unwrap();
+        assert!(err.contains("relay"), "{err}");
+        let started = Instant::now();
+        let caller = start_with(None, 16000, &wrong, &MediaOptions { host: LOOPBACK, relay_only: false }).await.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(1000), "{:?}", started.elapsed());
+        assert!(!candidate_types(&caller.sdp).contains(&"relay"));
+        let mut callee = start_with(Some(&caller.sdp), 16000, &wrong, &MediaOptions { host: LOOPBACK, relay_only: false }).await.unwrap();
+        caller.cmd.send(Cmd::Answer(callee.sdp.clone())).ok().unwrap();
+        caller.out.push(&tone(440.0, 16000, 2000), 16000);
+        let heard = sound(&mut callee, 1000, 16000).await;
+        assert!(share_at(&heard[8000..], 440.0, 16000) > 0.5);
+        assert_eq!((turn.active(), turn.relayed_packets()), (0, 0), "nothing relayed");
+        caller.cmd.send(Cmd::Close).ok().unwrap();
+        callee.cmd.send(Cmd::Close).ok().unwrap();
+        ended(&mut callee).await;
+    }
+
+    /// No TURN server in the list: relay only cannot start, the rest is as before.
+    #[tokio::test]
+    async fn relay_only_without_a_turn_server() {
+        let stun_only = json!({"ice_servers": [{"urls": ["stun:127.0.0.1:9"]}]});
+        assert!(start_with(None, 16000, &stun_only, &MediaOptions { host: LOOPBACK, relay_only: true }).await.is_err());
+        let m = start_with(None, 16000, &json!({}), &MediaOptions { host: LOOPBACK, relay_only: false }).await.unwrap();
+        assert_eq!(candidate_types(&m.sdp), vec!["host"]);
     }
 }

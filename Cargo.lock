@@ -517,7 +517,7 @@ dependencies = [
 
 [[package]]
 name = "chat-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -1025,19 +1025,26 @@ dependencies = [
 
 [[package]]
 name = "dialog-agent"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "chat-core",
  "env_logger",
+ "hmac 0.12.1",
  "log",
+ "md-5",
  "opus",
  "rand 0.9.5",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
+ "sha1 0.10.7",
  "str0m",
  "tempfile",
  "tokio",
+ "tokio-rustls",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -2440,6 +2447,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.6",
+]
+
+[[package]]
+name = "md-5"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
+dependencies = [
+ "cfg-if",
+ "digest 0.10.7",
 ]
 
 [[package]]

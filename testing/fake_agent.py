@@ -41,7 +41,7 @@ if "DIALOG_AGENT_ALLOWED" in os.environ:
     out({"event": "stop", "conversation_id": "c1", "from": "u1", "session_id": "s1"})
 # With FAKE_AGENT_CALL set, a call rings: answered, it plays back whatever is written to it.
 if os.environ.get("FAKE_AGENT_CALL"):
-    out({"event": "call", "call_id": "k1", "conversation_id": "c1", "from": "u1", "video": False})
+    out({"event": "call", "call_id": "k1", "conversation_id": "c1", "from": "u1", "from_number": "1234567812345678", "from_name": "Ana", "video": False})
 status = {}
 calls = {}
 

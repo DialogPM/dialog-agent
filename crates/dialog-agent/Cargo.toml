@@ -14,20 +14,37 @@ serde_json = "1"
 log = "0.4"
 env_logger = "0.11"
 # Calls (the `calls` feature): sans-IO WebRTC, the same library as server-sfu, and the Opus
-# codec (libopus; built with cmake when the system has none).
+# codec (opusic-sys builds libopus from its own copy of the source, always, with cmake).
 str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"], optional = true }
 opus = { version = "0.4", optional = true }
+# The TURN client of calls (src/turn.rs): the long-term credential (MD5 key, HMAC-SHA1
+# integrity) and TLS to `turns:` servers. All of these are already built for chat-core (its
+# HTTP and WebSocket clients use rustls with ring and the webpki roots); only md-5 is new, a
+# small pure-Rust crate. Default features are off so that rustls keeps a single crypto
+# provider (ring), as in the rest of the tree.
+hmac = { version = "0.12", optional = true }
+sha1 = { version = "0.10", optional = true }
+md-5 = { version = "0.10", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
 base64 = "0.22"
 rand = "0.9"
 
 [features]
 default = ["calls"]
 # Answering voice calls (src/call.rs, src/media.rs).
-calls = ["dep:str0m", "dep:opus"]
+calls = ["dep:str0m", "dep:opus", "dep:hmac", "dep:sha1", "dep:md-5", "dep:rustls", "dep:tokio-rustls", "dep:webpki-roots", "tokio/net"]
+# A test mode without a Dialog server (src/testing.rs): endpoints that call each other in
+# memory, with the real sound path over the loopback, for the tests of a program that links
+# this library. Off by default.
+testing = ["calls"]
 
 [dev-dependencies]
 tempfile = "3"
 base64 = "0.22"
+# A self-signed certificate for the test of TURN over TLS (the same build str0m's DTLS uses).
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 
 [[example]]
 name = "call_probe"
@@ -36,3 +53,11 @@ required-features = ["calls"]
 [[example]]
 name = "call_echo"
 required-features = ["calls"]
+
+[[example]]
+name = "aloboss_echo"
+required-features = ["calls"]
+
+[[test]]
+name = "test_mode"
+required-features = ["testing"]

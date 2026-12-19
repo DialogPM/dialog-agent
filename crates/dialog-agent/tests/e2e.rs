@@ -56,7 +56,18 @@ async fn answer(core: &Core, id: &str, options: &[&str], text: Option<&str>) -> 
     dispatch(core, "prompt_answer", json!({"message_id": id, "options": options, "text": text})).await
 }
 
+/// The next event, the connection's changes left out (they come whenever the connection
+/// changes; `agents_call_each_other` looks at them).
 async fn next_event(agent: &Agent) -> Event {
+    loop {
+        match next_any_event(agent).await {
+            Event::Connection { .. } => {}
+            e => return e,
+        }
+    }
+}
+
+async fn next_any_event(agent: &Agent) -> Event {
     tokio::time::timeout(Duration::from_secs(20), agent.next_event()).await.expect("an event in time").expect("the agent is open")
 }
 
@@ -659,14 +670,17 @@ async fn call_entries(agent: &Agent, conv: &str) -> Vec<String> {
     calls.iter().map(|m| serde_json::from_str::<Value>(m["system"]["value"].as_str().unwrap()).unwrap()["status"].as_str().unwrap().to_string()).collect()
 }
 
-/// One agent calls another through a real server: the call rings, is answered, each side
-/// hears the other's tone at its own sample rate, one hangs up and both have the call in the
-/// conversation. Then: a call that is declined, one the caller gives up on, and a call
-/// answered over the stdin/stdout protocol.
+/// One agent calls another through a real server: the call rings (with the caller's number
+/// and name), is answered, each side hears the other's tone at its own sample rate (through
+/// the sound channels on one side, in frames of exactly 20 ms), the queue is dropped and
+/// drained, one hangs up and both have the call in the conversation. Then: a call that is
+/// declined, one the caller gives up on, a call answered over the stdin/stdout protocol, and
+/// closing the agent with a call in progress and with one ringing, reopening its data
+/// directory right away each time.
 #[cfg(feature = "calls")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn agents_call_each_other() {
-    use dialog_agent::CallOptions;
+    use dialog_agent::{CallOptions, ConnectionState, EndReason};
     if server().is_empty() {
         eprintln!("CHATAPP_E2E_SERVER not set, skipping");
         return;
@@ -677,21 +691,41 @@ async fn agents_call_each_other() {
     let (caller, c) = Agent::register(&server(), USER_PASSWORD, base.path().join("caller"), "Caller").await.unwrap();
     let robot = Arc::new(robot);
 
+    // --- the connection: an Online event, and the state kept for connection_state -----------
+    wait_online(&robot).await;
+    assert_eq!(robot.connection_state(), ConnectionState::Online);
+
     // --- a call that is answered -----------------------------------------------------------
-    let out = caller.call(&r.account.number, CallOptions { sample_rate: 16000 }).await.unwrap();
+    let out = caller.call(&r.account.number, CallOptions { sample_rate: 16000, ..Default::default() }).await.unwrap();
     let Event::Call(incoming) = next_call_event(&robot).await else { panic!("expected a ringing call") };
     assert_eq!((incoming.from.as_str(), incoming.video, incoming.call_id.as_str()), (c.account.account_id.as_str(), false, out.call_id()));
+    // Who calls: the number as the engine gives it; no name yet, as the robot has not had a
+    // message from the caller, which brings their profile (see the declined call below).
+    assert_eq!(incoming.from_number.as_deref().map(digits), Some(digits(&c.account.number)));
+    assert_eq!(incoming.from_name, "");
     assert!(robot.answer("no-such-call", CallOptions::default()).await.is_err());
-    assert_eq!(robot.answer(&incoming.call_id, CallOptions { sample_rate: 44100 }).await.unwrap_err().code, "invalid_input");
-    let taken = robot.answer(&incoming.call_id, CallOptions { sample_rate: 8000 }).await.unwrap();
+    assert_eq!(robot.answer(&incoming.call_id, CallOptions { sample_rate: 44100, ..Default::default() }).await.unwrap_err().code, "invalid_input");
+    let taken = robot.answer(&incoming.call_id, CallOptions { sample_rate: 8000, ..Default::default() }).await.unwrap();
     assert!(robot.answer(&incoming.call_id, CallOptions::default()).await.is_err(), "a call is answered once");
-    // Sound queued before the connection is up is played once it is.
-    taken.send(&tone(1000.0, 8000, 4000));
+    // The robot hears and speaks through the two channels. Sound queued before the
+    // connection is up is played once it is.
+    let (mut hear, speak) = taken.audio_channels();
+    speak.send(tone(1000.0, 8000, 4000)).await.unwrap();
     out.send(&tone(440.0, 16000, 4000));
+    assert!(taken.queued_ms() >= 3900, "what was sent on the channel counts as queued: {}", taken.queued_ms());
     assert!(taken.connected().await && out.connected().await, "both ends connect");
     assert_eq!(next_call_event(&robot).await, Event::CallConnected { call_id: incoming.call_id.clone() });
     assert_eq!(next_call_event(&caller).await, Event::CallConnected { call_id: incoming.call_id.clone() });
-    let (at_robot, at_caller) = tokio::join!(heard(&taken, 2000), heard(&out, 2000));
+    let from_channel = async {
+        let mut pcm = Vec::new();
+        while pcm.len() < 16000 {
+            let frame = tokio::time::timeout(Duration::from_secs(15), hear.recv()).await.expect("sound in time").expect("the call goes on");
+            assert_eq!(frame.len(), 160, "20 ms at 8000");
+            pcm.extend(frame);
+        }
+        pcm
+    };
+    let (at_robot, at_caller) = tokio::join!(from_channel, heard(&out, 2000));
     let (a, b) = (share_at(&at_robot[8000..], 440.0, 8000), share_at(&at_caller[16000..], 1000.0, 16000));
     assert!(a > 0.5, "the robot hears the caller's 440 Hz: {a}");
     assert!(b > 0.5, "the caller hears the robot's 1000 Hz: {b}");
@@ -699,34 +733,59 @@ async fn agents_call_each_other() {
     assert!(taken.queued_ms() > 0);
     taken.clear();
     assert_eq!(taken.queued_ms(), 0);
+    // A last sentence: drained returns once it was all sent, in real time.
+    let started = std::time::Instant::now();
+    speak.send(tone(1000.0, 8000, 500)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), taken.drained()).await.expect("drained in time");
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(400) && took < Duration::from_secs(3), "{took:?}");
+    assert_eq!(taken.queued_ms(), 0);
+    tokio::time::timeout(Duration::from_millis(100), taken.drained()).await.expect("nothing queued: at once");
     assert!(robot.active_call(&incoming.call_id).is_some());
     taken.hang_up().await;
-    assert_eq!(taken.ended().as_deref(), Some("hangup"));
-    assert_eq!(next_call_event(&robot).await, Event::CallEnded { call_id: incoming.call_id.clone(), reason: "hangup".into() });
-    assert_eq!(next_call_event(&caller).await, Event::CallEnded { call_id: incoming.call_id.clone(), reason: "remote_hangup".into() });
-    assert_eq!(out.ended().as_deref(), Some("remote_hangup"));
-    assert!(tokio::time::timeout(Duration::from_secs(5), out.recv()).await.unwrap_or(None).is_none() || out.recv().await.is_none(), "no sound after the end");
+    assert_eq!(taken.ended(), Some(EndReason::Hangup));
+    assert_eq!(next_call_event(&robot).await, Event::CallEnded { call_id: incoming.call_id.clone(), reason: EndReason::Hangup });
+    assert_eq!(next_call_event(&caller).await, Event::CallEnded { call_id: incoming.call_id.clone(), reason: EndReason::RemoteHangup });
+    assert_eq!(out.ended(), Some(EndReason::RemoteHangup));
+    // What was heard before the end and not read yet still comes out; then nothing.
+    while tokio::time::timeout(Duration::from_secs(5), out.recv()).await.expect("no sound after the end").is_some() {}
     assert!(robot.active_call(&incoming.call_id).is_none());
     assert_eq!(call_entries(&robot, &incoming.conversation_id).await, ["answered"]);
     let caller_conv = caller.conversation_with(&r.account.number).await.unwrap();
     assert_eq!(call_entries(&caller, &caller_conv).await, ["answered"]);
 
+    while tokio::time::timeout(Duration::from_secs(5), hear.recv()).await.expect("the channel ends with the call").is_some() {}
+    assert!(speak.send(vec![0; 160]).await.is_err(), "nothing is taken after the end");
+    taken.drained().await;
+
     // --- declined ----------------------------------------------------------------------------
+    // A message brings the caller's profile to the robot: the next call carries their name.
+    caller.send(&r.account.number, "hello").await.unwrap();
+    let mut named = false;
+    for _ in 0..150 {
+        if robot.rpc("get_conversation", json!({"conversation_id": incoming.conversation_id})).await.unwrap()["title"] == "Caller" {
+            named = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(named, "the robot learns the caller's name");
     let out = caller.call(&r.account.number, CallOptions::default()).await.unwrap();
     let Event::Call(incoming) = next_call_event(&robot).await else { panic!("expected a ringing call") };
+    assert_eq!(incoming.from_name, "Caller");
     robot.decline(&incoming.call_id).await.unwrap();
-    assert_eq!(next_call_event(&robot).await, Event::CallEnded { call_id: incoming.call_id.clone(), reason: "declined".into() });
-    assert_eq!(next_call_event(&caller).await, Event::CallEnded { call_id: incoming.call_id.clone(), reason: "declined".into() });
+    assert_eq!(next_call_event(&robot).await, Event::CallEnded { call_id: incoming.call_id.clone(), reason: EndReason::Declined });
+    assert_eq!(next_call_event(&caller).await, Event::CallEnded { call_id: incoming.call_id.clone(), reason: EndReason::Declined });
     assert!(!out.connected().await);
-    assert_eq!(out.ended().as_deref(), Some("declined"));
+    assert_eq!(out.ended(), Some(EndReason::Declined));
     assert!(robot.decline(&incoming.call_id).await.is_err());
 
     // --- the caller gives up while it rings ------------------------------------------------------
     let out = caller.call(&r.account.number, CallOptions::default()).await.unwrap();
     let Event::Call(incoming) = next_call_event(&robot).await else { panic!("expected a ringing call") };
     out.hang_up().await;
-    assert_eq!(next_call_event(&caller).await, Event::CallEnded { call_id: incoming.call_id.clone(), reason: "hangup".into() });
-    assert_eq!(next_call_event(&robot).await, Event::CallEnded { call_id: incoming.call_id.clone(), reason: "cancelled".into() });
+    assert_eq!(next_call_event(&caller).await, Event::CallEnded { call_id: incoming.call_id.clone(), reason: EndReason::Hangup });
+    assert_eq!(next_call_event(&robot).await, Event::CallEnded { call_id: incoming.call_id.clone(), reason: EndReason::Cancelled });
     assert!(robot.answer(&incoming.call_id, CallOptions::default()).await.is_err(), "nothing left to answer");
     assert_eq!(call_entries(&robot, &incoming.conversation_id).await, ["answered", "declined", "missed"]);
     assert_eq!(call_entries(&caller, &caller_conv).await, ["answered", "declined", "cancelled"]);
@@ -739,14 +798,15 @@ async fn agents_call_each_other() {
     let mut next = async || -> Value { serde_json::from_str(&tokio::time::timeout(Duration::from_secs(20), lines.next_line()).await.expect("a line in time").unwrap().unwrap()).unwrap() };
     let call = |id: u32, method: &str, params: Value| format!("{}\n", json!({"id": id, "method": method, "params": params}));
     assert_eq!(next().await["event"], "ready");
-    let out = caller.call(&r.account.number, CallOptions { sample_rate: 16000 }).await.unwrap();
+    let out = caller.call(&r.account.number, CallOptions { sample_rate: 16000, ..Default::default() }).await.unwrap();
     let ringing = loop {
         let v = next().await;
         if v["event"] == "call" {
             break v;
         }
     };
-    assert_eq!((ringing["call_id"].as_str(), ringing["from"].as_str()), (Some(out.call_id()), Some(c.account.account_id.as_str())));
+    assert_eq!((ringing["call_id"].as_str(), ringing["from"].as_str(), ringing["from_name"].as_str()), (Some(out.call_id()), Some(c.account.account_id.as_str()), Some("Caller")));
+    assert!(ringing["from_number"].is_string());
     let id = out.call_id().to_string();
     to_agent.write_all(call(1, "call_answer", json!({"call_id": id, "sample_rate": 8000})).as_bytes()).await.unwrap();
     // Calls run concurrently: sound is written once the answer to `call_answer` is in.
@@ -775,6 +835,7 @@ async fn agents_call_each_other() {
             connected = true;
         } else if v["event"] == "call_audio" {
             assert_eq!(v["call_id"], json!(id));
+            assert_eq!(v["pcm"].as_str().unwrap().len(), 428, "20 ms: 320 bytes in base64");
             let raw = b64.decode(v["pcm"].as_str().unwrap()).unwrap();
             at_robot.extend(raw.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
         }
@@ -791,7 +852,7 @@ async fn agents_call_each_other() {
         }
     }
     assert_eq!(next_call_event(&caller).await, Event::CallConnected { call_id: id.clone() });
-    assert_eq!(next_call_event(&caller).await, Event::CallEnded { call_id: id.clone(), reason: "remote_hangup".into() });
+    assert_eq!(next_call_event(&caller).await, Event::CallEnded { call_id: id.clone(), reason: EndReason::RemoteHangup });
     to_agent.write_all(call(5, "call_audio", json!({"call_id": id, "pcm": ""})).as_bytes()).await.unwrap();
     loop {
         let v = next().await;
@@ -802,5 +863,67 @@ async fn agents_call_each_other() {
     }
     to_agent.write_all(call(6, "close", json!({})).as_bytes()).await.unwrap();
     served.await.unwrap();
+    // A closed agent's events end (after what was left).
+    while tokio::time::timeout(Duration::from_secs(5), robot.next_event()).await.expect("next_event ends after close").is_some() {}
+
+    // --- closed with a call in progress: the data directory opens again at once ---------------
+    let robot_dir = base.path().join("robot");
+    let robot = Agent::connect(options(&robot_dir, &r.account.number, AGENT_PASSWORD)).await.expect("the directory opens right after close");
+    wait_online(&robot).await;
+    let out = caller.call(&r.account.number, CallOptions::default()).await.unwrap();
+    let Event::Call(incoming) = next_call_event(&robot).await else { panic!("expected a ringing call") };
+    let taken = robot.answer(&incoming.call_id, CallOptions::default()).await.unwrap();
+    assert!(taken.connected().await && out.connected().await);
+    taken.send(&tone(1000.0, 16000, 10_000));
+    tokio::time::timeout(Duration::from_secs(20), robot.close()).await.expect("close does not hang");
+    assert_eq!(taken.ended(), Some(EndReason::Hangup));
+    tokio::time::timeout(Duration::from_secs(1), taken.drained()).await.expect("nothing is played after close");
+    assert!(robot.active_call(&incoming.call_id).is_none());
+    let mut rest = vec![];
+    while let Some(e) = tokio::time::timeout(Duration::from_secs(5), robot.next_event()).await.expect("next_event ends after close") {
+        rest.push(e);
+    }
+    assert!(rest.contains(&Event::CallEnded { call_id: incoming.call_id.clone(), reason: EndReason::Hangup }), "{rest:?}");
+    loop {
+        match next_call_event(&caller).await {
+            Event::CallConnected { .. } => {}
+            e => break assert_eq!(e, Event::CallEnded { call_id: incoming.call_id.clone(), reason: EndReason::RemoteHangup }),
+        }
+    }
+
+    // --- closed while a call rings: it becomes a missed call ------------------------------------
+    let robot = Agent::connect(options(&robot_dir, &r.account.number, AGENT_PASSWORD)).await.expect("the directory opens again");
+    wait_online(&robot).await;
+    let out = caller.call(&r.account.number, CallOptions::default()).await.unwrap();
+    let Event::Call(incoming) = next_call_event(&robot).await else { panic!("expected a ringing call") };
+    robot.close().await;
+    let mut rest = vec![];
+    while let Some(e) = tokio::time::timeout(Duration::from_secs(5), robot.next_event()).await.expect("next_event ends after close") {
+        rest.push(e);
+    }
+    assert!(rest.contains(&Event::CallEnded { call_id: incoming.call_id.clone(), reason: EndReason::Missed }), "{rest:?}");
+    assert!(robot.answer(&incoming.call_id, CallOptions::default()).await.is_err());
+    out.hang_up().await;
+    let robot = Agent::connect(options(&robot_dir, &r.account.number, AGENT_PASSWORD)).await.expect("and again");
+    assert_eq!(robot.me().await.unwrap().number, r.account.number);
+    robot.close().await;
     caller.close().await;
+}
+
+#[cfg(feature = "calls")]
+fn digits(s: &str) -> String {
+    s.chars().filter(char::is_ascii_digit).collect()
+}
+
+/// Waits for the agent's Online event (other events before it are skipped): every agent
+/// here was just opened, so it has one coming.
+#[cfg(feature = "calls")]
+async fn wait_online(agent: &Agent) {
+    use dialog_agent::ConnectionState;
+    loop {
+        if next_any_event(agent).await == (Event::Connection { state: ConnectionState::Online }) {
+            assert_eq!(agent.connection_state(), ConnectionState::Online);
+            return;
+        }
+    }
 }
