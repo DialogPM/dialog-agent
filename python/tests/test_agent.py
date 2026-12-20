@@ -64,6 +64,42 @@ class AgentTest(unittest.TestCase):
                 a.set_session_title("c1", "s1", "  ")
             self.assertEqual(e.exception.code, "invalid_input")
 
+    def test_profile(self):
+        import tempfile
+        with agent() as a:
+            self.assertEqual(a.profile(), {"name": "Fake", "status": "", "photo": False})
+            self.assertEqual(a.set_name("Helper")["name"], "Helper")
+            self.assertEqual(a.set_status("Answers within a minute")["status"], "Answers within a minute")
+            with tempfile.TemporaryDirectory() as d:
+                png = os.path.join(d, "photo.png")
+                with open(png, "wb") as f:
+                    f.write(b"\x89PNG\r\n\x1a\nrest")
+                # A relative path is made absolute before it reaches the program.
+                cwd = os.getcwd()
+                os.chdir(d)
+                try:
+                    self.assertTrue(a.set_photo("photo.png")["photo"])
+                finally:
+                    os.chdir(cwd)
+                text = os.path.join(d, "notes.txt")
+                with open(text, "w") as f:
+                    f.write("not a picture")
+                with self.assertRaises(AgentError) as e:
+                    a.set_profile(name="Other", photo=text)
+                self.assertEqual(e.exception.code, "invalid_input")
+            self.assertEqual(a.profile(), {"name": "Helper", "status": "Answers within a minute", "photo": True}, "nothing changed")
+            self.assertFalse(a.remove_photo()["photo"])
+            self.assertTrue(a.set_photo(b"\xff\xd8\xff\xe0 jpeg")["photo"])
+            for bad, code in ((dict(name=" "), "invalid_input"), (dict(status="x" * 141), "invalid_input"), (dict(photo="/no/such.png"), "not_found")):
+                with self.assertRaises(AgentError) as e:
+                    a.set_profile(**bad)
+                self.assertEqual(e.exception.code, code)
+            with self.assertRaises(AgentError) as e:
+                a.set_profile(photo=b"x", remove_photo=True)
+            self.assertEqual(e.exception.code, "invalid_input")
+            self.assertEqual(a.set_profile(status="", remove_photo=True), {"name": "Helper", "status": "", "photo": False})
+            self.assertEqual(a.clear_status()["status"], "")
+
     def test_open_line(self):
         with agent() as a:
             self.assertTrue(a.open_line, "on by default")

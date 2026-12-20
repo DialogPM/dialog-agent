@@ -30,6 +30,26 @@ export interface Account {
   name: string;
 }
 
+export interface Profile {
+  name: string;
+  /** The line under the name (the profile's "about" text); "" when none. */
+  status: string;
+  /** Whether a profile photo is set. */
+  photo: boolean;
+}
+
+export interface ProfileUpdate {
+  /** 1 to 64 characters. */
+  name?: string;
+  /** At most 140 characters; "" removes it. */
+  status?: string;
+  /** The path of an image file, or its bytes: JPEG, PNG, WebP, GIF or BMP, at most 20 MiB
+   * (cropped to a square of at most 512 x 512 and sent as a JPEG). */
+  photo?: string | Uint8Array;
+  /** Removes the photo (not together with `photo`). */
+  removePhoto?: boolean;
+}
+
 export interface RequestOption {
   /** What comes back in the outcome; left out, the options are numbered "1", "2"... */
   id?: string;
@@ -122,6 +142,16 @@ export class Agent extends EventEmitter {
   openLine: boolean;
   call(method: string, params?: Record<string, unknown>): Promise<unknown>;
   me(): Promise<Account>;
+  /** The agent's profile as people see it (those with an accepted conversation). */
+  profile(): Promise<Profile>;
+  /** Changes what is named, all at once; nothing changes when a check fails. */
+  setProfile(update: ProfileUpdate): Promise<Profile>;
+  setName(name: string): Promise<Profile>;
+  /** "" removes the status. */
+  setStatus(status: string): Promise<Profile>;
+  clearStatus(): Promise<Profile>;
+  setPhoto(photo: string | Uint8Array): Promise<Profile>;
+  removePhoto(): Promise<Profile>;
   /** `to`: a conversation id, an account id, an account number or an @username. */
   send(to: string, text: string, sessionId?: string): Promise<string>;
   /** Shows what the agent is doing; re-send about every 5 s while working. */

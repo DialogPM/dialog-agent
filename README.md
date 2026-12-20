@@ -445,6 +445,46 @@ for event in agent.events():
 
 An app without sessions, or with them turned off, shows one ordinary conversation.
 
+## Profile: name, status, photo
+
+The agent has a profile like a person's: a name, a status (the line the apps show under the
+name, their "About" text) and a photo. It is set at any time, all parts at once or one by
+one; what is not named stays as it is, and nothing changes when a check fails.
+
+| | Python | Node.js | Rust | Protocol |
+|---|---|---|---|---|
+| read | `agent.profile()` | `agent.profile()` | `agent.profile().await` | `profile` → `{name, status, photo}` |
+| several at once | `agent.set_profile(name=, status=, photo=, remove_photo=)` | `agent.setProfile({ name, status, photo, removePhoto })` | `agent.update_profile(ProfileUpdate::new().name(..).status(..).photo(..))` | `set_profile {name?, status?, photo?, photo_base64?, remove_photo?}` |
+| name | `set_name(name)` | `setName(name)` | `set_name(&name)` | `set_profile {name}` |
+| status | `set_status(text)`, `clear_status()` | `setStatus(text)`, `clearStatus()` | `set_status(&text)`, `clear_status()` | `set_profile {status}` (`""` removes it) |
+| photo | `set_photo(path or bytes)`, `remove_photo()` | `setPhoto(path or Uint8Array)`, `removePhoto()` | `set_photo(path)`, `set_photo_bytes(&bytes)`, `remove_photo()` | `set_profile {photo: path}`, `{photo_base64}`, `{remove_photo: true}` |
+
+Each call returns the profile as it is afterwards, `{"name", "status", "photo"}` (`photo`:
+whether one is set). In Rust, `agent.photo().await` also gives the photo's bytes as people
+receive them.
+
+Limits: a name has 1 to 64 characters, a status at most 140 (spaces around them are dropped).
+A photo is a JPEG, PNG, WebP, GIF (its first frame) or BMP file of at most 20 MiB; it is
+cropped to the middle square, scaled down to at most 512 x 512 pixels and sent as a JPEG, as
+in the apps. Errors: `invalid_input` (empty or too long name, too long status, not an image),
+`not_found` (no file at the path), `payload_too_large` (over 20 MiB).
+
+Who sees it: the profile is end-to-end encrypted. People with an accepted conversation with
+the agent (the agent wrote or answered there, or placed or answered a call) see the name,
+status and photo, and are told of every change right away (by short messages the agent
+sends in the background: closing the agent right after a change leaves them for its next
+start; apps also look again by themselves about once an hour). Someone whose conversation
+the agent has not accepted yet, a message request or a caller the agent did not answer, sees
+only the agent's number until the agent answers them. On their side, a person who has not
+accepted the agent's conversation sees its name and status once the agent wrote to them,
+and its photo once they accept.
+
+```python
+agent.set_profile(name="Deploy agent", status="Deploys on request, 9 to 18", photo="logo.png")
+agent.set_status("Away until Monday")
+agent.remove_photo()
+```
+
 ## The protocol of `dialog-agent run`
 
 One JSON object per line.
@@ -458,7 +498,9 @@ One JSON object per line.
     ← {"event": "answer", "request_id": "…", "state": "answered", …}
     ← {"id": 3, "error": {"code": "invalid_input", "message": "…"}}
 
-Methods: `me`, `send {to, text, session_id?}`,
+Methods: `me`, `profile` → `{name, status, photo}`,
+`set_profile {name?, status?, photo?, photo_base64?, remove_photo?}` → the profile,
+`send {to, text, session_id?}`,
 `ask {to, text, kind?, options?, allow_text?, expires_in?, session_id?, always?}`,
 `wait {request_id, timeout?}`, `outcome {request_id}`, `cancel {request_id}`,
 `working {to, status}`, `idle {to}`, `send_file {to, path, caption?, session_id?}` →

@@ -1007,3 +1007,172 @@ async fn wait_online(agent: &Agent) {
         }
     }
 }
+
+/// A 1 x 1 PNG.
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+/// A `side` x `side` 24-bit BMP of one colour (blue, green, red).
+fn bmp(side: u32, bgr: [u8; 3]) -> Vec<u8> {
+    let row = (side * 3).div_ceil(4) * 4;
+    let size = 54 + row * side;
+    let mut v = Vec::new();
+    v.extend_from_slice(b"BM");
+    v.extend_from_slice(&size.to_le_bytes());
+    v.extend_from_slice(&[0, 0, 0, 0]);
+    v.extend_from_slice(&54u32.to_le_bytes());
+    v.extend_from_slice(&40u32.to_le_bytes());
+    v.extend_from_slice(&(side as i32).to_le_bytes());
+    v.extend_from_slice(&(side as i32).to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.extend_from_slice(&24u16.to_le_bytes());
+    v.extend_from_slice(&[0u8; 24]);
+    for _ in 0..side {
+        for _ in 0..side {
+            v.extend_from_slice(&bgr);
+        }
+        v.resize(v.len() + (row - side * 3) as usize, 0);
+    }
+    v
+}
+
+/// The agent as a contact in `core`, once `check` holds.
+async fn wait_contact(core: &Core, account_id: &str, what: &str, check: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..200 {
+        if let Ok(c) = dispatch(core, "get_contact", json!({"account_id": account_id})).await {
+            if check(&c) {
+                return c;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+async fn avatar_of(core: &Core, contact: &Value) -> Vec<u8> {
+    use base64::Engine as _;
+    let data = dispatch(core, "read_media", json!({"path": contact["avatar_path"]})).await.unwrap();
+    base64::engine::general_purpose::STANDARD.decode(data.as_str().unwrap()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_sets_its_profile() {
+    use dialog_agent::{ErrorKind, ProfileUpdate};
+    if server().is_empty() {
+        eprintln!("CHATAPP_E2E_SERVER not set, skipping");
+        return;
+    }
+    let _ = env_logger::builder().try_init();
+    let base = tempfile::tempdir().unwrap();
+    let (agent, registered) = Agent::register(&server(), AGENT_PASSWORD, base.path().join("agent"), "Profile agent").await.unwrap();
+    let agent = Arc::new(agent);
+    let agent_id = registered.account.account_id.clone();
+    let profile = agent.profile().await.unwrap();
+    assert_eq!((profile.name.as_str(), profile.status.as_str(), profile.photo), ("Profile agent", "", false));
+    assert_eq!(agent.photo().await.unwrap(), None);
+
+    // --- Ana writes and the agent answers: their chat is accepted, Ana holds its profile key --
+    let ana = person(&base.path().join("ana")).await;
+    let ana_conv = dispatch(&ana, "open_direct_conversation", json!({"account_id": agent_id})).await.unwrap()["id"].as_str().unwrap().to_string();
+    dispatch(&ana, "send_message", json!({"conversation_id": ana_conv, "text": "hi"})).await.unwrap();
+    let Event::Message(incoming) = next_event(&agent).await else { panic!("expected a message") };
+    // Bob writes too, and the agent never answers him: a message request.
+    let bob = person(&base.path().join("bob")).await;
+    let bob_conv = dispatch(&bob, "open_direct_conversation", json!({"account_id": agent_id})).await.unwrap()["id"].as_str().unwrap().to_string();
+    dispatch(&bob, "send_message", json!({"conversation_id": bob_conv, "text": "hello?"})).await.unwrap();
+    let Event::Message(from_bob) = next_event(&agent).await else { panic!("expected Bob's message") };
+    assert_ne!(from_bob.conversation_id, incoming.conversation_id);
+    agent.send(&incoming.conversation_id, "Hello, Ana").await.unwrap();
+    wait_contact(&ana, &agent_id, "the agent's name", |c| c["profile_name"] == "Profile agent").await;
+
+    // --- name, status and photo at once ---------------------------------------------------------
+    let png = base.path().join("photo.png");
+    use base64::Engine as _;
+    std::fs::write(&png, base64::engine::general_purpose::STANDARD.decode(PNG).unwrap()).unwrap();
+    let profile = agent.update_profile(ProfileUpdate::new().name(" Helper ").status("Answers within a minute").photo(&png)).await.unwrap();
+    assert_eq!((profile.name.as_str(), profile.status.as_str(), profile.photo), ("Helper", "Answers within a minute", true));
+    assert_eq!(agent.profile().await.unwrap(), profile);
+    let photo = agent.photo().await.unwrap().expect("a photo");
+    assert_eq!(&photo[..2], &[0xff, 0xd8], "sent as a JPEG");
+    let seen = wait_contact(&ana, &agent_id, "the new profile", |c| c["profile_name"] == "Helper" && c["avatar_path"].is_string()).await;
+    assert_eq!(seen["about"], "Answers within a minute");
+    assert_eq!(seen["display_name"], "Helper");
+    assert_eq!(avatar_of(&ana, &seen).await, photo, "Ana sees the agent's photo");
+
+    // --- what is refused changes nothing ---------------------------------------------------------
+    let text = base.path().join("notes.txt");
+    std::fs::write(&text, "not a picture").unwrap();
+    assert_eq!(agent.set_photo(&text).await.unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!(agent.set_photo(base.path().join("missing.png")).await.unwrap_err().kind(), ErrorKind::NotFound);
+    assert_eq!(agent.set_name("  ").await.unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!(agent.set_status(&"x".repeat(141)).await.unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!(agent.update_profile(ProfileUpdate::new().name("Other").photo(&text)).await.unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!(agent.profile().await.unwrap(), profile, "a refused photo keeps the name too");
+    assert_eq!(agent.photo().await.unwrap().as_deref(), Some(&photo[..]));
+
+    // --- a photo from bytes, a name alone ------------------------------------------------------
+    let red = agent.set_photo_bytes(&bmp(8, [0, 0, 255])).await.unwrap();
+    assert!(red.photo);
+    let red_photo = agent.photo().await.unwrap().unwrap();
+    assert_ne!(red_photo, photo);
+    let seen = wait_contact(&ana, &agent_id, "the photo from bytes", |c| c["avatar_path"].is_string() && c["avatar_path"] != seen["avatar_path"]).await;
+    assert_eq!(avatar_of(&ana, &seen).await, red_photo);
+    assert_eq!(agent.set_name("Helper 2").await.unwrap().status, "Answers within a minute", "the status stays");
+    wait_contact(&ana, &agent_id, "the new name", |c| c["profile_name"] == "Helper 2").await;
+
+    // --- photo and status removed ----------------------------------------------------------------
+    let cleared = agent.update_profile(ProfileUpdate::new().clear_status().remove_photo()).await.unwrap();
+    assert_eq!((cleared.name.as_str(), cleared.status.as_str(), cleared.photo), ("Helper 2", "", false));
+    assert_eq!(agent.photo().await.unwrap(), None);
+    let seen = wait_contact(&ana, &agent_id, "the photo and status removed", |c| c["avatar_path"].is_null() && c["about"].as_str().unwrap_or_default().is_empty()).await;
+    assert_eq!(seen["profile_name"], "Helper 2");
+
+    // --- Bob, whose message the agent never answered, has no profile key: only the number -------
+    let bob_sees = dispatch(&bob, "get_contact", json!({"account_id": agent_id})).await.unwrap();
+    assert!(bob_sees["profile_name"].is_null() && bob_sees["avatar_path"].is_null(), "{bob_sees}");
+
+    // --- Carol, written to first by the agent, has not accepted it: name and status, no photo ---
+    agent.set_photo(&png).await.unwrap();
+    let carol = person(&base.path().join("carol")).await;
+    let carol_id = dispatch(&carol, "get_state", Value::Null).await.unwrap()["account"]["account_id"].as_str().unwrap().to_string();
+    agent.set_status("Writes first").await.unwrap();
+    agent.send(&carol_id, "Hello, Carol").await.unwrap();
+    let carol_sees = wait_contact(&carol, &agent_id, "the agent's name at Carol", |c| c["profile_name"] == "Helper 2" && c["about"] == "Writes first").await;
+    assert!(carol_sees["avatar_path"].is_null(), "a stranger's photo waits for acceptance: {carol_sees}");
+    carol.shutdown().await;
+    agent.update_profile(ProfileUpdate::new().clear_status().remove_photo()).await.unwrap();
+
+    // --- the same over the stdin/stdout protocol ------------------------------------------------
+    let (mut to_agent, agent_in) = tokio::io::duplex(1 << 16);
+    let (agent_out, from_agent) = tokio::io::duplex(1 << 16);
+    let served = tokio::spawn(stdio::serve(agent.clone(), agent_in, agent_out));
+    let mut lines = BufReader::new(from_agent).lines();
+    async fn reply(lines: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>, id: i64) -> Value {
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line()).await.expect("a line in time").unwrap().expect("the agent is serving");
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == json!(id) {
+                return v;
+            }
+        }
+    }
+    let call = |id: i64, method: &str, params: Value| format!("{}\n", json!({"id": id, "method": method, "params": params}));
+    to_agent.write_all(call(1, "profile", Value::Null).as_bytes()).await.unwrap();
+    assert_eq!(reply(&mut lines, 1).await["result"], json!({"name": "Helper 2", "status": "", "photo": false}));
+    to_agent.write_all(call(2, "set_profile", json!({"status": "On call", "photo": png.to_string_lossy()})).as_bytes()).await.unwrap();
+    assert_eq!(reply(&mut lines, 2).await["result"], json!({"name": "Helper 2", "status": "On call", "photo": true}));
+    to_agent.write_all(call(3, "set_profile", json!({"photo_base64": base64::engine::general_purpose::STANDARD.encode(bmp(4, [255, 0, 0]))})).as_bytes()).await.unwrap();
+    assert_eq!(reply(&mut lines, 3).await["result"]["photo"], true);
+    to_agent.write_all(call(4, "set_profile", json!({"photo": "x.png", "remove_photo": true})).as_bytes()).await.unwrap();
+    assert_eq!(reply(&mut lines, 4).await["error"]["code"], "invalid_input");
+    to_agent.write_all(call(5, "set_profile", json!({"name": 5})).as_bytes()).await.unwrap();
+    assert_eq!(reply(&mut lines, 5).await["error"]["code"], "invalid_input");
+    to_agent.write_all(call(6, "set_profile", json!({"remove_photo": true, "status": ""})).as_bytes()).await.unwrap();
+    assert_eq!(reply(&mut lines, 6).await["result"], json!({"name": "Helper 2", "status": "", "photo": false}));
+    // (Before `close`: the notice to Ana is sent by the agent's queue.)
+    wait_contact(&ana, &agent_id, "the profile set over stdio", |c| c["avatar_path"].is_null() && c["about"].as_str().unwrap_or_default().is_empty()).await;
+    to_agent.write_all(call(7, "close", Value::Null).as_bytes()).await.unwrap();
+    reply(&mut lines, 7).await;
+    tokio::time::timeout(Duration::from_secs(20), served).await.expect("serve ends after close").unwrap();
+    ana.shutdown().await;
+    bob.shutdown().await;
+}

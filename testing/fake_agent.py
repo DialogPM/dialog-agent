@@ -2,6 +2,7 @@
 """A stand-in for `dialog-agent run`, for the tests of the libraries: it speaks the protocol
 and answers every request the way its question says ("approve", "deny", "always", "expire",
 "slow")."""
+import base64
 import json
 import os
 import sys
@@ -47,6 +48,39 @@ if os.environ.get("FAKE_AGENT_CALL"):
     out({"event": "call", "call_id": "k1", "conversation_id": "c1", "from": "u1", "from_number": "1234567812345678", "from_name": "Ana", "video": False})
 status = {}
 calls = {}
+# The profile as `profile` / `set_profile` keep it: a photo is any file or bytes that start
+# like a PNG or a JPEG.
+profile = {"name": "Fake", "status": "", "photo": False}
+
+
+def set_profile(p):
+    if sum(1 for k in ("photo", "photo_base64") if p.get(k) is not None) + (1 if p.get("remove_photo") else 0) > 1:
+        return {"code": "invalid_input", "message": "one of `photo`, `photo_base64` and `remove_photo`"}
+    name = p.get("name")
+    if name is not None and not (0 < len(name.strip()) <= 64):
+        return {"code": "invalid_input", "message": "the name has 1 to 64 characters"}
+    st = p.get("status")
+    if st is not None and len(st.strip()) > 140:
+        return {"code": "invalid_input", "message": "the status is longer than 140 characters"}
+    head = None
+    if p.get("photo") is not None:
+        if not os.path.isabs(p["photo"]) or not os.path.isfile(p["photo"]):
+            return {"code": "not_found", "message": "no file at " + p["photo"]}
+        with open(p["photo"], "rb") as f:
+            head = f.read(8)
+    elif p.get("photo_base64") is not None:
+        head = base64.b64decode(p["photo_base64"])[:8]
+    if head is not None and not (head.startswith(b"\x89PNG") or head.startswith(b"\xff\xd8")):
+        return {"code": "invalid_input", "message": "not an image"}
+    if name is not None:
+        profile["name"] = name.strip()
+    if st is not None:
+        profile["status"] = st.strip()
+    if head is not None:
+        profile["photo"] = True
+    if p.get("remove_photo"):
+        profile["photo"] = False
+    return None
 
 
 def outcome(rid):
@@ -58,6 +92,11 @@ def handle(req):
     m, p, rid = req.get("method"), req.get("params") or {}, req.get("id")
     if m == "me":
         return out({"id": rid, "result": {"number": os.environ.get("DIALOG_AGENT_NUMBER", "")}})
+    if m == "profile":
+        return out({"id": rid, "result": dict(profile)})
+    if m == "set_profile":
+        err = set_profile(p)
+        return out({"id": rid, "error": err} if err else {"id": rid, "result": dict(profile)})
     # A session named in a call shows in the id it returns ("m3@s1"), for the tests to see.
     at = "@" + p["session_id"] if p.get("session_id") else ""
     if m == "send":

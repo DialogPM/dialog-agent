@@ -33,6 +33,11 @@
 //! them, see [`call`]. Anyone can call it, any number of times, without the agent accepting
 //! their conversation first ([`Options::open_line`]).
 //!
+//! **Profile**: the agent's name, status and photo, as people see them, with
+//! [`Agent::profile`], [`Agent::set_name`], [`Agent::set_status`], [`Agent::set_photo`],
+//! [`Agent::remove_photo`] or several at once with [`Agent::update_profile`]; see [`profile`]
+//! for who sees them and when.
+//!
 //! The local data of the agent (keys, messages) is in `data_dir`, locked with the account
 //! password: nothing is kept in an operating system keystore, and the password is never
 //! written to disk.
@@ -54,6 +59,7 @@ pub mod call;
 #[cfg(feature = "calls")]
 #[doc(hidden)]
 pub mod media;
+pub mod profile;
 pub mod stdio;
 /// A TURN server for tests only (the TURN client's tests and the test mode's relay).
 #[cfg(all(feature = "calls", any(test, feature = "testing")))]
@@ -66,6 +72,7 @@ mod turn;
 
 #[cfg(feature = "calls")]
 pub use call::{Call, CallOptions, EndReason, IncomingCall};
+pub use profile::{Profile, ProfileUpdate, MAX_NAME_CHARS, MAX_PHOTO_BYTES, MAX_STATUS_CHARS};
 
 /// Why a call failed: `code` is stable ("invalid_password", "not_found", "invalid_input",
 /// "network"...), `message` is for people. [`Error::kind`] gives the code as an enum.

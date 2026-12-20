@@ -36,4 +36,14 @@ refuses; `place_call(to)` calls someone. Anyone can call the agent, any number o
 without the agent accepting their conversation first; `Agent(open_line=False)` turns that off
 and `agent.open_line` says which it is.
 
+Profile (`../README.md`): `profile()` returns `{"name", "status", "photo"}`;
+`set_profile(name=, status=, photo=, remove_photo=)` changes what is named at once,
+`set_name(name)`, `set_status(text)` / `clear_status()` and `set_photo(path or bytes)` /
+`remove_photo()` one part. A name has 1 to 64 characters, a status at most 140; a photo is
+a JPEG, PNG, WebP, GIF or BMP of at most 20 MiB.
+
+```python
+agent.set_profile(name="Deploy agent", status="Deploys on request", photo="logo.png")
+```
+
 Tests: `python -m unittest discover -s tests` (against a stand-in for the program).

@@ -32,4 +32,14 @@ Calls: anyone can call the agent, any number of times, without the agent accepti
 conversation first; `Agent.start({ openLine: false })` turns that off and `agent.openLine`
 says which it is (`../README.md`).
 
+Profile (`../README.md`): `profile()` resolves to `{ name, status, photo }`;
+`setProfile({ name, status, photo, removePhoto })` changes what is named at once,
+`setName(name)`, `setStatus(text)` / `clearStatus()` and `setPhoto(path or Uint8Array)` /
+`removePhoto()` one part. A name has 1 to 64 characters, a status at most 140; a photo is a
+JPEG, PNG, WebP, GIF or BMP of at most 20 MiB.
+
+```js
+await agent.setProfile({ name: "Deploy agent", status: "Deploys on request", photo: "logo.png" });
+```
+
 Tests: `npm test` (against a stand-in for the program).

@@ -18,6 +18,11 @@
 //! `call_audio` call queues sound of any length to be played to them. A call exists for the
 //! other methods once `call_answer` (or `call`) has returned.
 //!
+//! Profile: `profile` returns `{name, status, photo}` (photo: whether one is set);
+//! `set_profile` `{name?, status?, photo?, photo_base64?, remove_photo?}` changes what it names
+//! (an empty `status` removes it; `photo` is the path of an image file, `photo_base64` its
+//! bytes) and returns the profile.
+//!
 //! Calls run concurrently (a `wait` does not hold up the calls after it); answers carry the
 //! id of their call.
 
@@ -51,6 +56,39 @@ async fn call_with(agent: &Agent, method: &str, p: &Value, events: Option<&mpsc:
     let done = |v: Result<crate::Outcome>| v.map(|o| serde_json::to_value(o).unwrap_or(Value::Null));
     match method {
         "me" => Ok(serde_json::to_value(agent.me().await?).unwrap_or(Value::Null)),
+        "profile" => Ok(serde_json::to_value(agent.profile().await?).unwrap_or(Value::Null)),
+        "set_profile" => {
+            let mut update = crate::ProfileUpdate::new();
+            let text = |name: &str| -> Result<Option<String>> {
+                match &p[name] {
+                    Value::Null => Ok(None),
+                    Value::String(s) => Ok(Some(s.clone())),
+                    _ => Err(Error::new("invalid_input", format!("`{name}` is a string"))),
+                }
+            };
+            if let Some(name) = text("name")? {
+                update = update.name(name);
+            }
+            if let Some(status) = text("status")? {
+                update = update.status(status);
+            }
+            let photo = text("photo")?;
+            let photo_base64 = text("photo_base64")?;
+            let remove = p["remove_photo"].as_bool().unwrap_or(false);
+            if usize::from(photo.is_some()) + usize::from(photo_base64.is_some()) + usize::from(remove) > 1 {
+                return Err(Error::new("invalid_input", "one of `photo`, `photo_base64` and `remove_photo`"));
+            }
+            if let Some(path) = photo {
+                update = update.photo(path);
+            } else if let Some(data) = photo_base64 {
+                use base64::Engine as _;
+                let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|_| Error::new("invalid_input", "`photo_base64` is base64"))?;
+                update = update.photo_bytes(bytes);
+            } else if remove {
+                update = update.remove_photo();
+            }
+            Ok(serde_json::to_value(agent.update_profile(update).await?).unwrap_or(Value::Null))
+        }
         "send" => {
             let id = agent.send_in(&text_param(p, "to")?, &text_param(p, "text")?, p["session_id"].as_str()).await?;
             Ok(json!({ "message_id": id }))

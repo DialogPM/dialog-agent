@@ -166,6 +166,51 @@ export class Agent extends EventEmitter {
     return this.call("me");
   }
 
+  /** The agent's profile as people see it: `{ name, status, photo }` (`photo`: whether a
+   * photo is set). */
+  profile() {
+    return this.call("profile");
+  }
+
+  /** Changes what is named, all at once; resolves to the profile. `name`: 1 to 64
+   * characters. `status`: the line under the name, at most 140 characters; "" removes it.
+   * `photo`: the path of an image file or its bytes (a Buffer or Uint8Array; JPEG, PNG, WebP,
+   * GIF or BMP, at most 20 MiB, cropped to a square of at most 512 x 512). `removePhoto:
+   * true` removes the photo. Nothing changes when a check fails. */
+  async setProfile({ name, status, photo, removePhoto = false } = {}) {
+    const params = {};
+    if (name !== undefined && name !== null) params.name = name;
+    if (status !== undefined && status !== null) params.status = status;
+    if (photo !== undefined && photo !== null && removePhoto) throw new AgentError("invalid_input", "either photo or removePhoto");
+    if (photo instanceof Uint8Array) params.photo_base64 = Buffer.from(photo.buffer, photo.byteOffset, photo.byteLength).toString("base64");
+    else if (photo !== undefined && photo !== null) params.photo = resolvePath(photo);
+    if (removePhoto) params.remove_photo = true;
+    return this.call("set_profile", params);
+  }
+
+  /** Changes the name people see (1 to 64 characters). */
+  setName(name) {
+    return this.setProfile({ name });
+  }
+
+  /** Sets the status, the line under the name (at most 140 characters; "" removes it). */
+  setStatus(status) {
+    return this.setProfile({ status });
+  }
+
+  clearStatus() {
+    return this.setProfile({ status: "" });
+  }
+
+  /** Sets the profile photo from an image file's path or bytes. */
+  setPhoto(photo) {
+    return this.setProfile({ photo });
+  }
+
+  removePhoto() {
+    return this.setProfile({ removePhoto: true });
+  }
+
   /** Sends a text message; resolves to its id. When the person uses sessions it goes to the
    * session of their latest message; `sessionId` (from a message event) names another one. */
   async send(to, text, sessionId) {

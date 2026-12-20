@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterator, Optional, Sequence, Union
 
 __all__ = ["Agent", "AgentError", "Call", "Outcome"]
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 
 class AgentError(Exception):
@@ -293,6 +293,61 @@ class Agent:
 
     def me(self) -> dict[str, Any]:
         return self.call("me")
+
+    def profile(self) -> dict[str, Any]:
+        """The agent's profile as people see it: ``{"name", "status", "photo"}`` (``photo``:
+        whether a photo is set)."""
+        return self.call("profile")
+
+    def set_profile(
+        self,
+        *,
+        name: Optional[str] = None,
+        status: Optional[str] = None,
+        photo: Union[str, "os.PathLike[str]", bytes, None] = None,
+        remove_photo: bool = False,
+    ) -> dict[str, Any]:
+        """Changes what is named, all at once, and returns the profile.
+
+        ``name``: 1 to 64 characters. ``status``: the line under the name, at most 140
+        characters; ``""`` removes it. ``photo``: the path of an image file or its bytes
+        (JPEG, PNG, WebP, GIF or BMP, at most 20 MiB; it is cropped to a square of at most
+        512 x 512). ``remove_photo=True`` removes the photo. Nothing changes when a check fails.
+        """
+        params: dict[str, Any] = {}
+        if name is not None:
+            params["name"] = name
+        if status is not None:
+            params["status"] = status
+        if photo is not None and remove_photo:
+            raise AgentError("invalid_input", "either photo or remove_photo")
+        if isinstance(photo, (bytes, bytearray, memoryview)):
+            params["photo_base64"] = base64.b64encode(bytes(photo)).decode("ascii")
+        elif photo is not None:
+            params["photo"] = os.path.abspath(os.fspath(photo))
+        if remove_photo:
+            params["remove_photo"] = True
+        return self.call("set_profile", params)
+
+    def set_name(self, name: str) -> dict[str, Any]:
+        """Changes the name people see (1 to 64 characters)."""
+        return self.set_profile(name=name)
+
+    def set_status(self, status: str) -> dict[str, Any]:
+        """Sets the status, the line under the name (at most 140 characters; ``""`` removes it)."""
+        return self.set_profile(status=status)
+
+    def clear_status(self) -> dict[str, Any]:
+        """Removes the status."""
+        return self.set_profile(status="")
+
+    def set_photo(self, photo: Union[str, "os.PathLike[str]", bytes]) -> dict[str, Any]:
+        """Sets the profile photo from an image file's path or bytes."""
+        return self.set_profile(photo=photo)
+
+    def remove_photo(self) -> dict[str, Any]:
+        """Removes the profile photo."""
+        return self.set_profile(remove_photo=True)
 
     def send(self, to: str, text: str, *, session_id: Optional[str] = None) -> str:
         """Sends a text message; returns its id.

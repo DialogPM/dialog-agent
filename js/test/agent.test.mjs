@@ -91,3 +91,32 @@ test("controlling an agent", async () => {
   await agent.close();
   await assert.rejects(start("correct horse", { allowed: ["@nobody"] }), (e) => e.code === "not_found");
 });
+
+test("profile: name, status and photo", async () => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const agent = await start();
+  assert.deepEqual(await agent.profile(), { name: "Fake", status: "", photo: false });
+  assert.equal((await agent.setName("Helper")).name, "Helper");
+  assert.equal((await agent.setStatus("Answers within a minute")).status, "Answers within a minute");
+  const dir = mkdtempSync(join(tmpdir(), "dialog-agent-"));
+  const png = join(dir, "photo.png");
+  writeFileSync(png, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2]));
+  assert.equal((await agent.setPhoto(png)).photo, true);
+  const text = join(dir, "notes.txt");
+  writeFileSync(text, "not a picture");
+  await assert.rejects(agent.setProfile({ name: "Other", photo: text }), (e) => e instanceof AgentError && e.code === "invalid_input");
+  assert.deepEqual(await agent.profile(), { name: "Helper", status: "Answers within a minute", photo: true }, "nothing changed");
+  assert.equal((await agent.removePhoto()).photo, false);
+  assert.equal((await agent.setPhoto(new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 7]))).photo, true);
+  assert.equal((await agent.setPhoto(Buffer.from([0xff, 0xd8, 0xff]))).photo, true);
+  await assert.rejects(agent.setName(" "), (e) => e.code === "invalid_input");
+  await assert.rejects(agent.setStatus("x".repeat(141)), (e) => e.code === "invalid_input");
+  await assert.rejects(agent.setPhoto("/no/such.png"), (e) => e.code === "not_found");
+  await assert.rejects(agent.setProfile({ photo: png, removePhoto: true }), (e) => e.code === "invalid_input");
+  assert.deepEqual(await agent.setProfile({ status: "", removePhoto: true }), { name: "Helper", status: "", photo: false });
+  assert.equal((await agent.clearStatus()).status, "");
+  await agent.close();
+  rmSync(dir, { recursive: true, force: true });
+});
