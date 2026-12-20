@@ -158,7 +158,7 @@ where
     // "ready" is always the first line; what happened while the agent was away follows.
     match agent.me().await {
         Ok(account) => {
-            let _ = out_tx.send(json!({ "event": "ready", "account": account, "allowed": agent.allowed() }));
+            let _ = out_tx.send(json!({ "event": "ready", "account": account, "allowed": agent.allowed(), "open_line": agent.open_line().await.unwrap_or(false) }));
         }
         Err(e) => {
             let _ = out_tx.send(json!({ "event": "error", "error": e }));

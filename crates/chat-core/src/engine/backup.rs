@@ -1229,7 +1229,7 @@ mod tests {
             account(&i, &f, 2)?;
             add_chat(&i, &uuid(2), "b")?;
             i.insert_message(message(&uuid(50), "b", &uuid(2), "in the other chat", vec![]))?;
-            let old_privacy = PrivacySettings { last_seen: "everyone".into(), read_receipts: true, typing_indicators: true };
+            let old_privacy = PrivacySettings { last_seen: "everyone".into(), read_receipts: true, typing_indicators: true, ..Default::default() };
             i.db.borrow().kv_set_json("privacy", &old_privacy)?;
             i.db.borrow().conn.execute("UPDATE conversations SET archived = 1, muted_until = 5000000000000, disappearing_seconds = 0, pinned = 1 WHERE id = 'b'", [])?;
             let backup = i.local_backup_run().await?;
@@ -1251,7 +1251,7 @@ mod tests {
             let newer = state(&i, "a")?;
             let notify = ChatNotify { mentions: false, replies: true, calls: Some(true) };
             i.set_chat_notify("a", notify)?;
-            let new_privacy = PrivacySettings { last_seen: "nobody".into(), read_receipts: false, typing_indicators: false };
+            let new_privacy = PrivacySettings { last_seen: "nobody".into(), read_receipts: false, typing_indicators: false, messages_from: "everyone".into() };
             i.db.borrow().kv_set_json("privacy", &new_privacy)?;
             i.db.borrow().conn.execute_batch("DELETE FROM messages WHERE conversation_id = 'b'; DELETE FROM conversations WHERE id = 'b'; DELETE FROM vault_dirty;")?;
 

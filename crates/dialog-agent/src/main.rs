@@ -5,7 +5,7 @@
 //!
 //! Settings come from the environment, never from arguments (arguments are visible to every
 //! process of the machine): DIALOG_AGENT_SERVER, DIALOG_AGENT_NUMBER, DIALOG_AGENT_PASSWORD,
-//! DIALOG_AGENT_DATA, DIALOG_AGENT_DEVICE.
+//! DIALOG_AGENT_DATA, DIALOG_AGENT_DEVICE, DIALOG_AGENT_ALLOWED, DIALOG_AGENT_OPEN_LINE.
 
 use std::sync::Arc;
 

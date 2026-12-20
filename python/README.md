@@ -32,6 +32,8 @@ Voice calls (`../README.md`): a `{"event": "call", ...}` rings; `answer_call(cal
 sample_rate=16000)` returns a `Call` with `read(timeout=)` (about 20 ms of the caller's voice
 as `bytes`, 16-bit little-endian mono; `None` when the call is over), `write(pcm)`, `clear()`,
 `queued_ms()`, `hang_up()`, `wait_connected(timeout=)` and `ended`; `decline_call(call_id)`
-refuses; `place_call(to)` calls someone.
+refuses; `place_call(to)` calls someone. Anyone can call the agent, any number of times,
+without the agent accepting their conversation first; `Agent(open_line=False)` turns that off
+and `agent.open_line` says which it is.
 
 Tests: `python -m unittest discover -s tests` (against a stand-in for the program).

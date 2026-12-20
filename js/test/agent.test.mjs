@@ -44,6 +44,14 @@ test("errors carry a code", async () => {
   await assert.rejects(start("wrong"), (e) => e instanceof AgentError && e.code === "invalid_password");
 });
 
+test("open line", async () => {
+  for (const [extra, want] of [[{}, true], [{ openLine: false }, false], [{ openLine: true }, true]]) {
+    const agent = await start("correct horse", extra);
+    assert.equal(agent.openLine, want, JSON.stringify(extra));
+    await agent.close();
+  }
+});
+
 test("sessions", async () => {
   const agent = await start();
   const message = await new Promise((resolve) => agent.on("message", resolve));

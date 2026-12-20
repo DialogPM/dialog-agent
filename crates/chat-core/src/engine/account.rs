@@ -813,6 +813,16 @@ impl Inner {
         if let Some(v) = patch.typing_indicators {
             p.typing_indicators = v;
         }
+        if let Some(m) = patch.messages_from {
+            if m != "requests" && m != "everyone" {
+                return Err(CoreError::invalid("messages_from must be requests or everyone"));
+            }
+            if m != p.messages_from {
+                // From now on (engine/requests.rs): the requests already here stay requests.
+                self.set_messages_from_at(crate::util::now_ms())?;
+                p.messages_from = m;
+            }
+        }
         self.db.borrow().kv_set_json("privacy", &p)?;
         self.vault_put_settings().await;
         Ok(p)

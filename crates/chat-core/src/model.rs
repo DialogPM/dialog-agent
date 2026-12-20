@@ -871,11 +871,20 @@ pub struct PrivacySettings {
     pub last_seen: String,
     pub read_receipts: bool,
     pub typing_indicators: bool,
+    /// Messages from new people (engine/requests.rs): `requests` (default) makes a new direct
+    /// chat started by someone we do not know a message request; `everyone` accepts it at once,
+    /// exactly as tapping "Accept" would. Absent (older versions) = `requests`.
+    #[serde(default = "default_messages_from")]
+    pub messages_from: String,
+}
+
+fn default_messages_from() -> String {
+    "requests".into()
 }
 
 impl Default for PrivacySettings {
     fn default() -> Self {
-        Self { last_seen: "everyone".into(), read_receipts: true, typing_indicators: true }
+        Self { last_seen: "everyone".into(), read_receipts: true, typing_indicators: true, messages_from: default_messages_from() }
     }
 }
 
@@ -1089,6 +1098,9 @@ pub struct PrivacyPatch {
     pub last_seen: Option<String>,
     pub read_receipts: Option<bool>,
     pub typing_indicators: Option<bool>,
+    /// `requests` or `everyone`.
+    #[serde(default)]
+    pub messages_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

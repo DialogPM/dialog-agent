@@ -51,7 +51,9 @@ function chatOf(agent) {
 
 // Claude Code gets our environment without DIALOG_AGENT_* / DIALOG_CLAUDE_* (the password).
 const env = claudeEnv(process.env);
-const agent = await Agent.start({ allowed: config.allowed }).catch((e) => {
+// Claude takes no calls: nobody outside the allow list should ring this account endlessly
+// (dialog-agent's open line; strangers' calls then follow the apps' rule).
+const agent = await Agent.start({ allowed: config.allowed, openLine: false }).catch((e) => {
   process.stderr.write(`dialog-claude-code: cannot start dialog-agent: ${e.code ?? ""} ${e.message}\n`);
   process.exit(1);
 });

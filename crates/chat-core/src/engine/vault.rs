@@ -147,6 +147,12 @@ enum Record {
         /// absent in records from older versions.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         notification_profiles: Option<super::notification_profiles::NotificationProfilesRecord>,
+        /// When `privacy.messages_from` last changed (engine/requests.rs). The privacy settings
+        /// carry no time of their own and an older version writes them without that field, so
+        /// it is taken from a record only when this is newer than ours; absent in records from
+        /// older versions (ours then stays).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        messages_from_at: Option<i64>,
     },
     Contact {
         account_id: String,
@@ -434,6 +440,7 @@ impl Inner {
                 media: Some(self.media_settings_record()).filter(|r| r.updated_at > 0),
                 chat_folders: Some(self.chat_folders_record()).filter(|r| r.updated_at > 0),
                 notification_profiles: Some(self.notification_profiles_record()).filter(|r| r.updated_at > 0 || r.manual.updated_at > 0),
+                messages_from_at: Some(self.messages_from_at()).filter(|t| *t > 0),
             }));
         }
         if let Some(id) = lid.strip_prefix("contact:") {
@@ -1018,7 +1025,12 @@ impl Inner {
                     }
                 }
             }
-            Record::Settings { privacy, profile_key, dnd, calls, media_retention, default_timer, media, chat_folders, notification_profiles } => {
+            Record::Settings { mut privacy, profile_key, dnd, calls, media_retention, default_timer, media, chat_folders, notification_profiles, messages_from_at } => {
+                // "Messages from new people": the newest change wins; otherwise ours stays.
+                match messages_from_at {
+                    Some(at) if at > self.messages_from_at() => self.set_messages_from_at(at)?,
+                    _ => privacy.messages_from = self.privacy()?.messages_from,
+                }
                 if let Some(p) = notification_profiles {
                     self.apply_synced_notification_profiles(p)?;
                 }
@@ -1423,9 +1435,10 @@ impl Inner {
         }
         let lid = lid_of(&rec);
         match &mut rec {
-            Record::Settings { privacy, .. } => {
+            Record::Settings { privacy, messages_from_at, .. } => {
                 if self.db.borrow().kv_get("privacy")?.is_some() {
                     *privacy = self.privacy()?;
+                    *messages_from_at = None;
                 }
             }
             Record::Conversation { target, accepted, .. } if existing.contains(&lid) => {
@@ -1631,6 +1644,45 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// "Messages from new people" (`privacy.messages_from`): a settings record from an older
+    /// app (no field, no time) leaves ours; a newer change from another device wins, an older
+    /// one loses; and the record this version writes carries the time.
+    #[tokio::test]
+    async fn messages_from_follows_the_newest_change() {
+        use super::super::backup::test_support::core;
+        let dir = tempfile::tempdir().unwrap();
+        let (core, _) = core(dir.path());
+        core.run(|i| async move {
+            let mut mine = i.privacy()?;
+            assert_eq!(mine.messages_from, "requests", "the default");
+            mine.messages_from = "everyone".into();
+            i.db.borrow().kv_set_json("privacy", &mine)?;
+            i.set_messages_from_at(1_000)?;
+
+            let old = r#"{"r":"settings","privacy":{"last_seen":"nobody","read_receipts":false,"typing_indicators":true}}"#;
+            i.apply_record(serde_json::from_str(old)?, false).await?;
+            let p = i.privacy()?;
+            assert_eq!(p.messages_from, "everyone", "an older app's record leaves ours");
+            assert_eq!((p.last_seen.as_str(), p.read_receipts), ("nobody", false), "the rest of it applies");
+
+            let older = r#"{"r":"settings","privacy":{"last_seen":"nobody","read_receipts":false,"typing_indicators":true,"messages_from":"requests"},"messages_from_at":999}"#;
+            i.apply_record(serde_json::from_str(older)?, false).await?;
+            assert_eq!(i.privacy()?.messages_from, "everyone", "an older change loses");
+
+            let newer = older.replace("999", "1001");
+            i.apply_record(serde_json::from_str(&newer)?, false).await?;
+            assert_eq!(i.privacy()?.messages_from, "requests", "a newer change wins");
+            assert_eq!(i.messages_from_at(), 1001);
+
+            let written = String::from_utf8(i.backup_record("settings")?.unwrap()).unwrap();
+            assert!(written.contains(r#""messages_from":"requests""#) && written.contains(r#""messages_from_at":1001"#), "{written}");
+            Ok(())
+        })
+        .await
+        .unwrap();
+        core.shutdown().await;
     }
 
     /// A conversation record from an app older than the exceptions while muted says nothing

@@ -490,6 +490,11 @@ impl Inner {
         let conv_id = self.ensure_direct_conversation(peer, outgoing).await?;
         if !outgoing && sender != self.me()? {
             self.on_direct_message_from(sender, dm.via_alias.as_deref()).await;
+            // "Messages from new people: everyone" (engine/requests.rs). Should it fail, the
+            // message still goes in, as in a request.
+            if let Err(e) = self.auto_accept_request(&conv_id, sender) {
+                log::warn!("cannot accept the chat with {sender}: {e}");
+            }
         }
         self.apply_data(&conv_id, sender, device, dm, outgoing)
     }

@@ -29,6 +29,10 @@
 //! another one with [`Agent::send_in`] or [`Request::in_session`]. The agent may propose a
 //! title with [`Agent::set_session_title`]; a title the person typed is never replaced.
 //!
+//! **Calls** (the `calls` feature, on by default): the agent answers voice calls and places
+//! them, see [`call`]. Anyone can call it, any number of times, without the agent accepting
+//! their conversation first ([`Options::open_line`]).
+//!
 //! The local data of the agent (keys, messages) is in `data_dir`, locked with the account
 //! password: nothing is kept in an operating system keystore, and the password is never
 //! written to disk.
@@ -241,13 +245,43 @@ pub struct Options {
     /// Who may command the agent: account numbers, @usernames or account ids. Empty: anyone.
     /// Messages and stops from anyone else never reach the program and are not marked read.
     pub allowed: Vec<String>,
+    /// Anyone may call the agent, any number of times (default true; only with the `calls`
+    /// feature, without it this device never takes strangers' calls). Without it, someone
+    /// whose conversation the agent has not accepted rings only their first three calls ever
+    /// (answering one accepts the conversation); after that their app says the agent has to
+    /// accept the conversation first, and an agent has nobody to tap "Accept". Nothing is
+    /// accepted by this: a caller the agent never answered or wrote to still gets no
+    /// receipts, no profile, and cannot add the agent to groups. It belongs to this sign-in
+    /// alone (not to the account's other devices) and is applied on every
+    /// [`Agent::connect`]. What still applies: blocked accounts, calls turned off, "calls from:
+    /// accepted chats" set in an app on the same account (it wins), and at most three new
+    /// calls a minute from one such caller.
+    pub open_line: bool,
+}
+
+impl Default for Options {
+    /// [`DEFAULT_SERVER`], no number or password, `./dialog-agent-data`, device "Agent",
+    /// `auto_read`, anyone allowed, `open_line`.
+    fn default() -> Self {
+        Options {
+            server_url: DEFAULT_SERVER.into(),
+            number: String::new(),
+            password: String::new(),
+            data_dir: PathBuf::from("dialog-agent-data"),
+            device_name: "Agent".into(),
+            auto_read: true,
+            allowed: Vec::new(),
+            open_line: true,
+        }
+    }
 }
 
 impl Options {
     /// From the environment: `DIALOG_AGENT_SERVER` (default https://chat.dialog.pm),
     /// `DIALOG_AGENT_NUMBER`, `DIALOG_AGENT_PASSWORD`, `DIALOG_AGENT_DATA` (default
     /// `./dialog-agent-data`), `DIALOG_AGENT_DEVICE` (default "Agent"), `DIALOG_AGENT_ALLOWED`
-    /// (comma separated; default: anyone).
+    /// (comma separated; default: anyone), `DIALOG_AGENT_OPEN_LINE` (default on; `0`, `false`,
+    /// `off` or `no` turn it off).
     pub fn from_env() -> Result<Self> {
         let var = |n: &str| std::env::var(n).ok().filter(|v| !v.trim().is_empty());
         Ok(Options {
@@ -258,8 +292,32 @@ impl Options {
             device_name: var("DIALOG_AGENT_DEVICE").unwrap_or_else(|| "Agent".into()),
             auto_read: true,
             allowed: parse_allowed(&var("DIALOG_AGENT_ALLOWED").unwrap_or_default()),
+            open_line: parse_switch(var("DIALOG_AGENT_OPEN_LINE").as_deref(), true),
         })
     }
+}
+
+/// A yes/no environment variable; unset or not understood: `default`.
+fn parse_switch(v: Option<&str>, default: bool) -> bool {
+    match v.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "false" | "off" | "no") => false,
+        Some("1" | "true" | "on" | "yes") => true,
+        _ => default,
+    }
+}
+
+/// Makes this device's open line (`Options::open_line`) what the program asked for; the
+/// engine asks for the password only when it changes. Without the `calls` feature it is
+/// always off: nothing here could answer.
+async fn apply_open_line(core: &Core, password: &str, wanted: bool) -> chat_core::Result<()> {
+    let wanted = wanted && cfg!(feature = "calls");
+    if dispatch(core, "get_open_line", Value::Null).await?["enabled"].as_bool() != Some(wanted) {
+        dispatch(core, "set_open_line", json!({ "password": password, "enabled": wanted })).await?;
+    }
+    if wanted && dispatch(core, "get_call_settings", Value::Null).await?["calls_from"] == json!("accepted") {
+        log::warn!("this account takes calls only from accepted chats (set in an app on it): strangers' calls will not ring here despite the open line");
+    }
+    Ok(())
 }
 
 pub const DEFAULT_SERVER: &str = "https://chat.dialog.pm";
@@ -793,6 +851,7 @@ impl Agent {
             if !name.trim().is_empty() {
                 dispatch(&core, "set_profile", json!({ "name": name.trim() })).await?;
             }
+            apply_open_line(&core, password, Options::default().open_line).await?;
             Ok(r)
         }
         .await;
@@ -831,7 +890,7 @@ impl Agent {
             if !o.number.trim().is_empty() && digits(&number) != digits(&o.number) {
                 return Err(chat_core::CoreError::invalid("this data directory belongs to another account"));
             }
-            Ok(())
+            apply_open_line(&core, &o.password, o.open_line).await
         }
         .await;
         if let Err(e) = opened {
@@ -1105,7 +1164,7 @@ impl Agent {
     /// Calls `to` (as in [`Agent::conversation_with`]) with voice. The call rings there for up
     /// to a minute; [`Call::connected`] says whether the person answered, [`Call::ended`] why
     /// not. A person who has not accepted the agent's conversation hears only the first few
-    /// calls ring.
+    /// calls ring (whatever their app's open line: it is the callee's setting).
     #[cfg(feature = "calls")]
     pub async fn call(&self, to: &str, options: CallOptions) -> Result<Call> {
         let conversation_id = self.conversation_with(to).await?;
@@ -1118,6 +1177,11 @@ impl Agent {
     #[cfg(feature = "calls")]
     pub fn active_call(&self, call_id: &str) -> Option<Call> {
         self.calls.get(call_id)
+    }
+
+    /// Whether anyone may call this agent any number of times ([`Options::open_line`]).
+    pub async fn open_line(&self) -> Result<bool> {
+        Ok(self.rpc("get_open_line", Value::Null).await?["enabled"].as_bool().unwrap_or(false))
     }
 
     /// The connection to the server now ([`Event::Connection`] reports each change).
@@ -1363,5 +1427,10 @@ mod tests {
         assert_eq!(safe_name("../../etc/passwd"), "_.._etc_passwd");
         assert_eq!(safe_name(""), "file");
         assert_eq!(parse_allowed(" 1234 5678 9012 3456, @ana ,,"), vec!["1234 5678 9012 3456", "@ana"]);
+        assert!(parse_switch(None, true) && !parse_switch(None, false));
+        assert!(!parse_switch(Some(" Off "), true) && !parse_switch(Some("0"), true) && !parse_switch(Some("false"), true));
+        assert!(parse_switch(Some("yes"), false) && parse_switch(Some("1"), false));
+        assert!(parse_switch(Some("maybe"), true), "not understood: the default");
+        assert!(Options::default().open_line && Options::default().auto_read);
     }
 }

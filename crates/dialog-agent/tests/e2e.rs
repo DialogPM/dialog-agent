@@ -72,7 +72,7 @@ async fn next_any_event(agent: &Agent) -> Event {
 }
 
 fn options(dir: &Path, number: &str, password: &str) -> Options {
-    Options { server_url: server(), number: number.into(), password: password.into(), data_dir: dir.to_path_buf(), device_name: "Agent".into(), auto_read: true, allowed: vec![] }
+    Options { server_url: server(), number: number.into(), password: password.into(), data_dir: dir.to_path_buf(), ..Default::default() }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -908,6 +908,86 @@ async fn agents_call_each_other() {
     assert_eq!(robot.me().await.unwrap().number, r.account.number);
     robot.close().await;
     caller.close().await;
+}
+
+/// Anyone can call an agent, any number of times (its open line, on by default): someone
+/// whose conversation the agent never accepted calls again and again. The agent declines the
+/// first calls, which accepts nothing, and each of them rang there; a fourth new call within
+/// a minute does not ring (the flood limit on strangers stays). With the open line off, the
+/// next call is refused with `need_permission`, which is what an agent that cannot accept
+/// conversations got before; on again, the calls ring, and the one answered connects.
+#[cfg(feature = "calls")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn anyone_can_call_an_agent() {
+    use dialog_agent::{CallOptions, EndReason};
+    if server().is_empty() {
+        eprintln!("CHATAPP_E2E_SERVER not set, skipping");
+        return;
+    }
+    let _ = env_logger::builder().try_init();
+    let base = tempfile::tempdir().unwrap();
+    let robot_dir = base.path().join("robot");
+    let (robot, r) = Agent::register(&server(), AGENT_PASSWORD, &robot_dir, "Robot").await.unwrap();
+    let (stranger, _) = Agent::register(&server(), USER_PASSWORD, base.path().join("stranger"), "Stranger").await.unwrap();
+    assert!(robot.open_line().await.unwrap(), "on for a new agent");
+    wait_online(&robot).await;
+    let accepted = async |agent: &Agent, conv: &str| agent.rpc("get_conversation", json!({"conversation_id": conv})).await.unwrap()["accepted"] == json!(true);
+
+    // --- three calls ring and are declined: the conversation stays a request ----------------
+    let mut conv = String::new();
+    for n in 0..3 {
+        let out = stranger.call(&r.account.number, CallOptions::default()).await.unwrap();
+        let Event::Call(incoming) = next_call_event(&robot).await else { panic!("call {n} rings") };
+        assert_eq!(incoming.call_id, out.call_id());
+        conv = incoming.conversation_id.clone();
+        robot.decline(&incoming.call_id).await.unwrap();
+        assert_eq!(next_call_event(&robot).await, Event::CallEnded { call_id: incoming.call_id.clone(), reason: EndReason::Declined });
+        assert_eq!(next_call_event(&stranger).await, Event::CallEnded { call_id: incoming.call_id.clone(), reason: EndReason::Declined });
+    }
+    assert!(!accepted(&robot, &conv).await, "declining accepts nothing");
+
+    // --- a fourth new call within the minute is dropped ---------------------------------------
+    let out = stranger.call(&r.account.number, CallOptions::default()).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(5), next_call_event(&robot)).await.is_err(), "the flood limit holds");
+    out.hang_up().await;
+    assert_eq!(next_call_event(&stranger).await, Event::CallEnded { call_id: out.call_id().to_string(), reason: EndReason::Hangup });
+    robot.close().await;
+
+    // --- the open line off: what an agent got before -----------------------------------------
+    // (A new engine starts a new minute for the flood limit.)
+    let robot = Agent::connect(Options { open_line: false, ..options(&robot_dir, &r.account.number, AGENT_PASSWORD) }).await.unwrap();
+    assert!(!robot.open_line().await.unwrap());
+    wait_online(&robot).await;
+    let out = stranger.call(&r.account.number, CallOptions::default()).await.unwrap();
+    assert_eq!(next_call_event(&stranger).await, Event::CallEnded { call_id: out.call_id().to_string(), reason: EndReason::NeedPermission });
+    assert!(tokio::time::timeout(Duration::from_secs(3), next_call_event(&robot)).await.is_err(), "it did not ring");
+    robot.close().await;
+
+    // --- on again: the stranger's calls ring, and the one answered connects ----------------
+    let robot = Agent::connect(options(&robot_dir, &r.account.number, AGENT_PASSWORD)).await.unwrap();
+    assert!(robot.open_line().await.unwrap());
+    wait_online(&robot).await;
+    let out = stranger.call(&r.account.number, CallOptions::default()).await.unwrap();
+    let Event::Call(incoming) = next_call_event(&robot).await else { panic!("the fifth call rings") };
+    robot.decline(&incoming.call_id).await.unwrap();
+    assert_eq!(next_call_event(&stranger).await, Event::CallEnded { call_id: out.call_id().to_string(), reason: EndReason::Declined });
+    let out = stranger.call(&r.account.number, CallOptions::default()).await.unwrap();
+    let incoming = loop {
+        match next_call_event(&robot).await {
+            Event::Call(incoming) => break incoming,
+            Event::CallEnded { .. } => {}
+            e => panic!("{e:?}"),
+        }
+    };
+    assert_eq!(incoming.call_id, out.call_id());
+    assert!(!accepted(&robot, &conv).await);
+    let taken = robot.answer(&incoming.call_id, CallOptions::default()).await.unwrap();
+    assert!(taken.connected().await && out.connected().await, "the sixth call is answered");
+    assert!(accepted(&robot, &conv).await, "answering accepts the conversation, as in the apps");
+    taken.hang_up().await;
+    assert_eq!(call_entries(&robot, &conv).await, ["declined", "declined", "declined", "missed", "declined", "answered"]);
+    robot.close().await;
+    stranger.close().await;
 }
 
 #[cfg(feature = "calls")]

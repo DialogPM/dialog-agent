@@ -157,9 +157,24 @@ silence. Sound that is not read is dropped after ten seconds' worth.
 | stop speaking | `call.clear()` | `call.clear()` | `call_clear` `{call_id}` |
 | end | `call.hang_up()` | `call.hang_up().await` | `call_hang_up` `{call_id}` |
 
-Calls from accounts outside `DIALOG_AGENT_ALLOWED` do not ring. A stranger's first calls
-ring like in the apps, and answering one accepts their conversation. The call shows in the
+Calls from accounts outside `DIALOG_AGENT_ALLOWED` do not ring. The call shows in the
 conversation on both sides ("Voice call, 2 min", "Missed call").
+
+**Anyone can call the agent, any number of times** (the "open line", on by default). In the
+apps, someone whose conversation was never accepted rings only their first three calls; after
+that their app says "… has to accept your conversation first" and the call does not ring. An
+agent has nobody to tap "Accept", so a caller whose first calls it did not answer (it was not
+running, it declined them, the connection failed) could never reach it again. With the open
+line every call rings. It accepts nothing: a caller the agent never answered or wrote to gets
+no read receipts and no profile, and cannot add the agent to a group (answering a call or
+writing to someone accepts their conversation, as in the apps). Still in force: blocked
+accounts, calls turned off, "calls from: accepted chats" set in an app on the same account
+(the account owner's choice wins; the agent logs a warning), and at most three new calls a
+minute from one caller whose conversation is not accepted (a fourth within the minute does not
+ring). The setting belongs to the agent's own sign-in, never to the account's other devices,
+and is applied each time the agent starts. Turn it off with `DIALOG_AGENT_OPEN_LINE=0`
+(Python `Agent(open_line=False)`, Node `{ openLine: false }`, Rust `Options.open_line`); the
+`ready` line says which it is (`open_line`). Without the `calls` feature it is always off.
 
 A call the agent places rings for a minute; `wait_connected` (Rust `Call::connected`) says
 whether the person answered. A person who has not accepted the agent's conversation hears
@@ -249,6 +264,7 @@ Agent::connect(o: Options) -> Result<Agent>           // first time: number + pa
 Agent::close(&self)                                   // async; ends calls, stops the engine, closes the data
 Agent::me(&self) -> Result<Account>                   // async
 Agent::connection_state(&self) -> ConnectionState
+Agent::open_line(&self) -> Result<bool>               // async; anyone may call (Options.open_line)
 Agent::next_event(&self) -> Option<Event>             // async; None once the agent is closed
 
 // Calls
@@ -271,7 +287,8 @@ pcm_to_le_bytes(pcm: &[i16]) -> Vec<u8>
 pcm_from_le_bytes(bytes: &[u8]) -> Vec<i16>
 
 // Types
-Options { server_url, number, password, data_dir, device_name, auto_read, allowed }
+Options { server_url, number, password, data_dir, device_name, auto_read, allowed, open_line }
+                                                      // Options::default(): open_line true; Options::from_env()
 CallOptions { sample_rate, relay_only }               // 8000, 12000, 16000 (default), 24000, 48000; relay_only false
                                                       // build it as CallOptions { sample_rate: 8000, ..Default::default() }
 IncomingCall { call_id, conversation_id, from, from_number: Option<String>, from_name: String, video }
@@ -449,7 +466,7 @@ Methods: `me`, `send {to, text, session_id?}`,
 `set_commands {to, commands: [{command, description}]}`,
 `set_session_title {to, session_id, title}`, `rpc {command, params}` (any engine command),
 `close`. The first line is always
-`{"event": "ready", "account": {…}, "allowed": [account ids]}`. `to` is a conversation id, an account id, an account
+`{"event": "ready", "account": {…}, "allowed": [account ids], "open_line": true}`. `to` is a conversation id, an account id, an account
 number or an @username.
 
 ## This repository

@@ -28,4 +28,8 @@ status)` / `idle(to)`, `agent.on("stop", ...)`, `ask(to, { ..., always: true })`
 `outcome.always`, `sendFile(to, path, caption)`, `download(messageId, attachmentId)`,
 `setCommands(to, [{ command, description }])`.
 
+Calls: anyone can call the agent, any number of times, without the agent accepting their
+conversation first; `Agent.start({ openLine: false })` turns that off and `agent.openLine`
+says which it is (`../README.md`).
+
 Tests: `npm test` (against a stand-in for the program).

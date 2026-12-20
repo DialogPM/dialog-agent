@@ -64,6 +64,14 @@ class AgentTest(unittest.TestCase):
                 a.set_session_title("c1", "s1", "  ")
             self.assertEqual(e.exception.code, "invalid_input")
 
+    def test_open_line(self):
+        with agent() as a:
+            self.assertTrue(a.open_line, "on by default")
+        with agent(open_line=False) as a:
+            self.assertFalse(a.open_line)
+        with agent(open_line=True) as a:
+            self.assertTrue(a.open_line)
+
     def test_controlling_an_agent(self):
         with agent(allowed=["@ana"]) as a:
             self.assertEqual(a.allowed, ["u1"])

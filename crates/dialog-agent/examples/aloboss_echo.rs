@@ -43,8 +43,7 @@ async fn main() -> Result<(), dialog_agent::Error> {
         password: args[2].clone(),
         number: args.get(3).cloned().unwrap_or_default(),
         device_name: "AloBoss".into(),
-        auto_read: true,
-        allowed: vec![],
+        ..Default::default()
     };
     let agent = Arc::new(Agent::connect(options).await?);
     eprintln!("signed in as {}, connection {:?}", agent.me().await?.number, agent.connection_state());

@@ -329,6 +329,22 @@ impl Inner {
         self.enable_auto_unlock().await
     }
 
+    /// Proof of the password for a setting of this device that must not be changed by whoever
+    /// merely holds the unlocked device (auto-answer, engine/auto_answer.rs). The same check as
+    /// turning on "remember the password": the password that opens the local lock file, so it
+    /// is asked even when the profile opens by itself. Data not locked with the password yet
+    /// (older versions, a device just linked) is checked against the account key instead.
+    pub(super) async fn require_lock_password(&self, password: &str) -> Result<()> {
+        if password.is_empty() {
+            return Err(CoreError::new(ErrorCode::InvalidPassword, "the password is required"));
+        }
+        let ok = if self.local_protected() { self.check_lock_password(password).await? } else { self.verify_password(password).await? };
+        if !ok {
+            return Err(CoreError::new(ErrorCode::InvalidPassword, "wrong password"));
+        }
+        Ok(())
+    }
+
     /// Whether `password` opens the local lock file (the password the data on this device is
     /// locked with, which the unlock screen asks for).
     async fn check_lock_password(&self, password: &str) -> Result<bool> {

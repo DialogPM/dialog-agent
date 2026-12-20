@@ -6,8 +6,12 @@
 //! conversation.
 //!
 //! Calls from accounts whose conversation is not accepted (message requests, see
-//! engine/requests.rs) never ring: the offer becomes a missed call and the caller is told
-//! `hangup` with reason `need_permission`. Offers from such strangers are also limited per
+//! engine/requests.rs): the first `STRANGER_CALLS` of each caller ring, so that someone new can
+//! reach us; after them the offer becomes a missed call and the caller is told `hangup` with
+//! reason `need_permission`. With "calls from: accepted" (engine/call_settings.rs) none of
+//! them rings: every offer is handled like one over that limit. With this device's open line
+//! on (engine/open_line.rs, for programs that take calls) all of them ring, past the limit
+//! too, unless "calls from: accepted" is set. Offers from such strangers are also limited per
 //! caller, so nobody can flood the call history; accepted conversations are never limited.
 //!
 //! Do not disturb (engine/dnd.rs), a notification profile that does not allow the caller
@@ -20,6 +24,11 @@
 //! event says `relay`, and what we send carries relay candidates only. The same goes for the
 //! calls with people who are not our contacts while the server's `calls_relay_strangers`
 //! setting is on (`relays_stranger`, engine/call_settings.rs); it is off by default.
+//!
+//! Auto-answer (engine/auto_answer.rs, this device only): an offer from a caller the user chose
+//! says `auto_answer` on its `call_signal` event and the UI answers it without a tap. Such an
+//! offer is not silenced by do not disturb, a notification profile or a muted chat; every
+//! other check above still applies to it.
 
 use std::rc::Rc;
 
@@ -146,6 +155,12 @@ pub struct CallSignalEvent {
     /// the caller is not in our contacts (engine/call_settings.rs): media must go through the TURN relay only
     /// (iceTransportPolicy "relay"), so the peer does not learn our IP address.
     pub relay: bool,
+    /// Answer this offer without asking (engine/auto_answer.rs). Only ever true on an "offer"
+    /// from someone else.
+    pub auto_answer: bool,
+    /// With `auto_answer`: answer with the camera on (false: the microphone only, even when the
+    /// call is a video call). False whenever `auto_answer` is.
+    pub auto_answer_video: bool,
 }
 
 fn valid_call_id(id: &str) -> bool {
@@ -313,17 +328,35 @@ impl Inner {
         if age > SIGNAL_MAX_AGE_MS || (s.kind == "react" && age > REACTION_MAX_AGE_MS) {
             return Ok(());
         }
+        // Auto-answer, decided once for this offer: `Some(video)` when the device answers it by
+        // itself. Such a call is not silenced below (it still has to ring at all).
+        let auto_answer = if !from_me && s.kind == "offer" { self.auto_answer_offer(from) } else { None };
         if s.kind == "react" && !self.call_burst_ok("react", &format!("{from}:{device}"), REACTIONS_PER_WINDOW, REACTION_WINDOW_MS) {
             return Ok(());
         }
         // Message request: the first calls ring (STRANGER_CALLS), relayed, so that someone new
-        // can reach us by calling. After them the call does not ring: the caller learns it
-        // needs permission (no `ringing`/`busy` that would tell it more), and other signals
-        // from it mean nothing to us. With do-not-disturb on nothing rings and none is used up.
+        // can reach us by calling (unless only accepted chats may ring). After them the call
+        // does not ring: the caller learns it needs permission (no `ringing`/`busy` that would tell it more), and other signals
+        // from it mean nothing to us. With do-not-disturb on nothing rings and none is used up
+        // (unless the call is answered by itself).
         let request = conversation_id.as_deref().filter(|c| !self.conversation_accepted_id(c));
         let rings = match s.kind.as_str() {
             _ if request.is_none() => true,
-            "offer" => !self.call_silenced(None) && self.stranger_call_rings(from, &s.call_id),
+            // Calls from accepted chats only: a stranger's offer never rings and uses up nothing.
+            // The account owner's choice, so it also wins over this device's open line.
+            "offer" if self.calls_from_accepted_only() => false,
+            // Open line (engine/open_line.rs): every call rings. The first ones are still
+            // counted, so that with the open line turned off later the caller is where the usual
+            // rule would have left them. Do not disturb and the like are handled below, as for
+            // an accepted chat: a missed call, and no `need_permission` to the caller.
+            "offer" if self.open_line() => {
+                if auto_answer.is_some() || !self.call_silenced(None) {
+                    self.stranger_call_rings(from, &s.call_id);
+                }
+                true
+            }
+            "offer" => (auto_answer.is_some() || !self.call_silenced(None)) && self.stranger_call_rings(from, &s.call_id),
+            _ if self.open_line() => true,
             _ => self.stranger_calls(from).iter().any(|c| *c == s.call_id),
         };
         if let Some(conv) = request.filter(|_| !rings) {
@@ -341,8 +374,9 @@ impl Inner {
             return Ok(());
         }
         // Do not disturb, a notification profile that does not allow the chat, or a muted chat
-        // whose calls do not ring (engine/chat_alerts.rs): a missed call, nothing rings.
-        if s.kind == "offer" && !from_me && self.call_silenced(conversation_id.as_deref()) {
+        // whose calls do not ring (engine/chat_alerts.rs): a missed call, nothing rings. Not for
+        // a call answered by itself: the device was set up to answer it.
+        if s.kind == "offer" && !from_me && auto_answer.is_none() && self.call_silenced(conversation_id.as_deref()) {
             if let Some(conv) = &conversation_id {
                 self.record_call_message(conv, &s.call_id, from, "missed", 0, sent_at)?;
             }
@@ -360,6 +394,8 @@ impl Inner {
                 data: s.data,
                 from_me,
                 relay,
+                auto_answer: auto_answer.is_some(),
+                auto_answer_video: auto_answer.unwrap_or(false),
             },
         );
         Ok(())

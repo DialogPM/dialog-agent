@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterator, Optional, Sequence, Union
 
 __all__ = ["Agent", "AgentError", "Call", "Outcome"]
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 
 class AgentError(Exception):
@@ -178,14 +178,19 @@ class Agent:
         data_dir: Optional[str] = None,
         binary: Optional[str] = None,
         allowed: Optional[Sequence[str]] = None,
+        open_line: Optional[bool] = None,
         ready_timeout: float = 120.0,
     ):
         """``allowed``: who may command the agent (account numbers, @usernames or account
         ids); messages and stops from anyone else never arrive. Default: ``DIALOG_AGENT_ALLOWED``
-        (comma separated), else anyone."""
+        (comma separated), else anyone.
+
+        ``open_line``: anyone may call the agent, any number of times, without the agent
+        accepting their conversation first. Default: ``DIALOG_AGENT_OPEN_LINE``, else on."""
         env = dict(os.environ)
         allowed_env = ",".join(a.strip() for a in allowed) if allowed is not None else None
-        for name, value in (("SERVER", server), ("NUMBER", number), ("PASSWORD", password), ("DATA", data_dir), ("ALLOWED", allowed_env)):
+        open_line_env = None if open_line is None else ("1" if open_line else "0")
+        for name, value in (("SERVER", server), ("NUMBER", number), ("PASSWORD", password), ("DATA", data_dir), ("ALLOWED", allowed_env), ("OPEN_LINE", open_line_env)):
             if value is not None:
                 env[f"DIALOG_AGENT_{name}"] = value
         command = binary or env.get("DIALOG_AGENT_BIN") or "dialog-agent"
@@ -201,6 +206,8 @@ class Agent:
         self.account: dict[str, Any] = {}
         #: The account ids that may command the agent (empty: anyone).
         self.allowed: list[str] = []
+        #: Anyone may call the agent, any number of times (see ``open_line`` above).
+        self.open_line: bool = False
         ready: "queue.Queue[Optional[dict[str, Any]]]" = queue.Queue()
         self._reader = threading.Thread(target=self._read, args=(ready,), daemon=True)
         self._reader.start()
@@ -217,6 +224,7 @@ class Agent:
             raise AgentError(first["error"].get("code", "internal"), first["error"].get("message", ""))
         self.account = first.get("account") or {}
         self.allowed = list(first.get("allowed") or [])
+        self.open_line = bool(first.get("open_line"))
 
     def _read(self, ready: "queue.Queue[Optional[dict[str, Any]]]") -> None:
         started = False

@@ -73,6 +73,8 @@ export class Agent extends EventEmitter {
   account = {};
   /** The account ids that may command the agent (empty: anyone). */
   allowed = [];
+  /** Anyone may call the agent, any number of times (the `openLine` option). */
+  openLine = false;
 
   /** Starts `dialog-agent run` and resolves once it is signed in. */
   static start(options = {}) {
@@ -80,7 +82,7 @@ export class Agent extends EventEmitter {
     return agent.#start(options).then(() => agent);
   }
 
-  #start({ server, number, password, dataDir, binary, allowed } = {}) {
+  #start({ server, number, password, dataDir, binary, allowed, openLine } = {}) {
     const env = { ...process.env };
     const set = (name, value) => {
       if (value !== undefined) env[`DIALOG_AGENT_${name}`] = value;
@@ -90,6 +92,7 @@ export class Agent extends EventEmitter {
     set("PASSWORD", password);
     set("DATA", dataDir);
     if (allowed !== undefined) set("ALLOWED", allowed.map((a) => String(a).trim()).join(","));
+    if (openLine !== undefined) set("OPEN_LINE", openLine ? "1" : "0");
     const command = binary ?? env.DIALOG_AGENT_BIN ?? "dialog-agent";
     const [program, ...args] = Array.isArray(command) ? command : [command];
     // The password travels in the environment of the child only, never as an argument.
@@ -113,6 +116,7 @@ export class Agent extends EventEmitter {
           }
           this.account = v.account ?? {};
           this.allowed = v.allowed ?? [];
+          this.openLine = v.open_line === true;
           resolve();
           return;
         }

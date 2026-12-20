@@ -18,6 +18,9 @@ export interface AgentOptions {
   /** Who may command the agent: account numbers, @usernames or account ids. Messages and
    * stops from anyone else never arrive. Default: DIALOG_AGENT_ALLOWED, else anyone. */
   allowed?: string[];
+  /** Anyone may call the agent, any number of times, without the agent accepting their
+   * conversation first. Default: DIALOG_AGENT_OPEN_LINE, else on. */
+  openLine?: boolean;
 }
 
 export interface Account {
@@ -115,6 +118,8 @@ export class Agent extends EventEmitter {
   account: Account;
   /** The account ids that may command the agent (empty: anyone). */
   allowed: string[];
+  /** Anyone may call the agent, any number of times (the `openLine` option). */
+  openLine: boolean;
   call(method: string, params?: Record<string, unknown>): Promise<unknown>;
   me(): Promise<Account>;
   /** `to`: a conversation id, an account id, an account number or an @username. */

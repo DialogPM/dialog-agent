@@ -34,6 +34,14 @@
 //! ```
 //!
 //! Several calls can go on at once, each with its own [`Call`].
+//!
+//! **Who can call.** Anyone, any number of times: [`crate::Options::open_line`] (on by
+//! default) tells the engine of this sign-in to let every caller ring, also people whose
+//! conversation the agent never accepted. Without it such a caller rings only three times
+//! ever, unless the agent answers one of those calls (answering accepts the conversation) or
+//! writes to them. Blocked accounts, calls turned off and "calls from: accepted chats" set in
+//! an app on the same account still apply, and so does a limit of three new calls a minute
+//! from one caller whose conversation is not accepted.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -2003,6 +2003,128 @@ async fn message_requests() {
     assert_eq!(offer["relay"], false);
 }
 
+/// "Messages from new people" (privacy `messages_from`, engine/requests.rs) and "calls from"
+/// (call settings `calls_from`, engine/calls.rs). `everyone` for messages: a stranger's new
+/// chat is accepted at once, exactly as tapping "Accept" (receipt, downloads, our profile key);
+/// requests from before the change stay requests. `accepted` for calls: only accepted chats
+/// and contacts ring; anyone else gets `need_permission` and leaves a missed call, as a
+/// stranger over the limit does. The defaults are today's behaviour.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn messages_and_calls_from_settings() {
+    if server().is_empty() {
+        return;
+    }
+    let url = server();
+    let (bob, eve, zed, carl, ana) = (Client::new("bob"), Client::new("eve"), Client::new("zed"), Client::new("carl"), Client::new("ana"));
+    let acc = register_all(&url, &[&bob, &eve, &zed, &carl, &ana]).await;
+    let b = acc[0].account_id.clone();
+    let privacy = |patch: Value| {
+        let patch: PrivacyPatch = serde_json::from_value(patch).unwrap();
+        let bob = &bob;
+        async move { bob.core.run(move |i| async move { i.set_privacy(patch).await }).await }
+    };
+    let call_settings = |patch: Value| {
+        let patch: chat_core::engine::CallSettingsPatch = serde_json::from_value(patch).unwrap();
+        let bob = &bob;
+        async move { bob.core.run(move |i| async move { i.set_call_settings(patch).await }).await.unwrap() }
+    };
+    let accepted = |conv: String| {
+        let bob = &bob;
+        async move { bob.core.run(move |i| async move { i.get_conversation(&conv) }).await.unwrap().accepted }
+    };
+
+    // The defaults: message requests, and calls from everyone.
+    let p = bob.core.run(|i| async move { i.privacy() }).await.unwrap();
+    assert_eq!(p.messages_from, "requests");
+    let cs = bob.core.run(|i| async move { Ok(i.get_call_settings()) }).await.unwrap();
+    assert_eq!(serde_json::to_value(cs.calls_from).unwrap(), "everyone");
+    assert!(privacy(serde_json::json!({ "messages_from": "nobody" })).await.is_err(), "only requests or everyone");
+
+    // Zed writes while the default holds: a request.
+    let zc = direct_conv(&zed, &acc[0].number).await;
+    send_text(&zed, &zc.id, "zed before").await;
+    let zb = bob.wait_message("zed before").await["conversation_id"].as_str().unwrap().to_string();
+    assert!(!accepted(zb.clone()).await);
+
+    // Messages from everyone: Eve's first message is accepted at once, like tapping "Accept".
+    let p = privacy(serde_json::json!({ "messages_from": "everyone" })).await.unwrap();
+    assert_eq!(p.messages_from, "everyone");
+    let ec = direct_conv(&eve, &acc[0].number).await;
+    let mut png = Vec::new();
+    image::RgbImage::from_fn(32, 32, |x, y| image::Rgb([x as u8 * 8, y as u8 * 8, 7]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let req: SendMessageRequest = serde_json::from_value(serde_json::json!({
+        "conversation_id": ec.id, "text": "eve says hi",
+        "attachments": [{ "data_base64": base64_encode(&png), "file_name": "x.png", "mime": "image/png", "kind": "image" }]
+    }))
+    .unwrap();
+    let sent = eve.core.run(move |i| async move { i.send_message(req).await }).await.unwrap();
+    let got = bob.wait_message("eve says hi").await;
+    let eb = got["conversation_id"].as_str().unwrap().to_string();
+    assert!(accepted(eb.clone()).await, "a new person's chat is accepted at once");
+    eve.wait_status(&sent.id, "delivered").await;
+    let mid = got["id"].as_str().unwrap().to_string();
+    bob.wait_event("automatic download", move |n, v| {
+        n == "message" && v["message"]["id"].as_str() == Some(mid.as_str()) && v["message"]["attachments"][0]["download_state"] == "done"
+    })
+    .await;
+    // Eve has Bob's profile key, so she sees his presence.
+    let bb = b.clone();
+    eve.wait_event("bob's presence", move |n, v| n == "presence" && v["account_id"].as_str() == Some(bb.as_str()) && v["online"] == true)
+        .await;
+    assert!(
+        bob.core.run(move |i| async move { Ok(!i.get_conversation(&eb)?.peer_is_contact) }).await.unwrap(),
+        "accepting does not make her a contact"
+    );
+
+    // Zed's request from before the change stays a request, also when he writes again.
+    send_text(&zed, &zc.id, "zed after").await;
+    bob.wait_message("zed after").await;
+    assert!(!accepted(zb.clone()).await, "requests already waiting stay requests");
+
+    // Calls from accepted chats only. Carl, a stranger who never wrote, does not ring: a
+    // missed call in his chat and "need_permission" for him; nothing is used up of the
+    // stranger allowance for later.
+    let cs = call_settings(serde_json::json!({ "calls_from": "accepted" })).await;
+    assert_eq!(serde_json::to_value(cs.calls_from).unwrap(), "accepted");
+    // (Carl opens his side of the chat, as the app does before calling: nothing reaches Bob.)
+    let cc = direct_conv(&carl, &acc[0].number).await;
+    call_offer(&carl, &b, "from-carl-1").await;
+    let hangup = carl.wait_event("need_permission", |n, v| n == "call_signal" && v["call_id"] == "from-carl-1" && v["kind"] == "hangup").await;
+    assert_eq!(hangup["data"]["reason"], "need_permission");
+    let missed = bob.wait_event("carl's missed call", |n, v| n == "message" && v["message"]["system"]["type"] == "call").await;
+    assert!(!saw_call(&bob, "from-carl-1", "offer"), "a stranger's call must not ring");
+    let cb = missed["conversation_id"].as_str().unwrap().to_string();
+    assert!(!accepted(cb.clone()).await, "a call accepts nothing");
+    // Zed's request does not ring either.
+    call_offer(&zed, &b, "from-zed-1").await;
+    zed.wait_event("need_permission", |n, v| n == "call_signal" && v["call_id"] == "from-zed-1" && v["kind"] == "hangup").await;
+    assert!(!saw_call(&bob, "from-zed-1", "offer"));
+    // Eve's chat is accepted: she rings. So does Ana, a contact with no chat yet.
+    call_offer(&eve, &b, "from-eve-1").await;
+    bob.wait_event("eve rings", |n, v| n == "call_signal" && v["call_id"] == "from-eve-1" && v["kind"] == "offer").await;
+    let an = acc[4].number.clone();
+    bob.core.run(move |i| async move { i.add_contact_by_number(&an, None).await }).await.unwrap();
+    call_offer(&ana, &b, "from-ana-1").await;
+    bob.wait_event("a contact rings", |n, v| n == "call_signal" && v["call_id"] == "from-ana-1" && v["kind"] == "offer").await;
+
+    // Back to everyone: Carl's next call rings (the first of his stranger allowance).
+    call_settings(serde_json::json!({ "calls_from": "everyone" })).await;
+    bob.core.run(|i| async move { i.call_offers.borrow_mut().clear(); Ok(()) }).await.unwrap();
+    call_offer(&carl, &b, "from-carl-2").await;
+    bob.wait_event("carl rings", |n, v| n == "call_signal" && v["call_id"] == "from-carl-2" && v["kind"] == "offer").await;
+
+    // Carl's chat was opened by a call after the change: his first message accepts it.
+    send_text(&carl, &cc.id, "carl writes").await;
+    bob.wait_message("carl writes").await;
+    assert!(accepted(cb).await, "a chat opened by a call is accepted when the caller writes");
+
+    // Back to requests: the setting reads back.
+    let p = privacy(serde_json::json!({ "messages_from": "requests" })).await.unwrap();
+    assert_eq!(p.messages_from, "requests");
+}
+
 /// Do not disturb (engine/dnd.rs): an accepted peer's call does not ring and becomes a missed
 /// Presence follows the user, not the connection: a device whose user is away (idle desktop,
 /// app in the background) does not show the account online; last seen is when they left.

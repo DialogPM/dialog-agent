@@ -662,6 +662,13 @@ rpc_table! {
     // Call privacy (engine/call_settings.rs).
     get_call_settings() -> crate::engine::CallSettings => |i| Ok(i.get_call_settings());
     set_call_settings(req: crate::engine::CallSettingsPatch) -> crate::engine::CallSettings => |i| i.set_call_settings(req).await;
+    // Auto-answer, this device only (engine/auto_answer.rs); changing it needs the password.
+    get_auto_answer() -> crate::engine::AutoAnswer => |i| Ok(i.get_auto_answer());
+    set_auto_answer(req: crate::engine::AutoAnswerPatch) -> crate::engine::AutoAnswer => |i| i.set_auto_answer(req).await;
+    // Open line, this device only (engine/open_line.rs): strangers' calls ring every time. For
+    // programs that take calls (crates/dialog-agent); the apps have no switch for it.
+    get_open_line() -> crate::engine::OpenLine => |i| Ok(i.get_open_line());
+    set_open_line(req: crate::engine::OpenLinePatch) -> crate::engine::OpenLine => |i| i.set_open_line(req).await;
     // Media quality and auto-download rules (engine/media_settings.rs).
     get_media_settings() -> crate::engine::media_settings::MediaSettings => |i| Ok(i.get_media_settings());
     set_media_settings(req: crate::engine::media_settings::MediaSettingsPatch) -> crate::engine::media_settings::MediaSettings => |i| i.set_media_settings(req).await;

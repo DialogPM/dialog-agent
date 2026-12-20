@@ -28,7 +28,10 @@ if "@nobody" in allowed:
     sys.exit(2)
 # Resolved to account ids: "@ana" is u1 here.
 allowed_ids = sorted({"u1" if a == "@ana" else a for a in allowed})
-out({"event": "ready", "account": {"account_id": "a1", "number": os.environ.get("DIALOG_AGENT_NUMBER", ""), "username": None, "name": "Fake"}, "allowed": allowed_ids})
+# The open line is on unless DIALOG_AGENT_OPEN_LINE turns it off (as `Options::from_env`).
+open_line = os.environ.get("DIALOG_AGENT_OPEN_LINE", "").strip().lower() not in ("0", "false", "off", "no")
+out({"event": "ready", "account": {"account_id": "a1", "number": os.environ.get("DIALOG_AGENT_NUMBER", ""), "username": None, "name": "Fake"}, "allowed": allowed_ids,
+     "open_line": open_line})
 out({"event": "message", "message_id": "m0", "conversation_id": "c1", "from": "u1", "from_name": "Ana", "text": "hello", "kind": "text", "sent_at": 1,
      "session_id": "s1", "session_title": "Plan", "session_new": True,
      "attachments": [{"id": "m0-0", "file_name": "notes.txt", "mime": "text/plain", "size": 5, "kind": "file"}]})
