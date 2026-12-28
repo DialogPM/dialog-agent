@@ -484,6 +484,7 @@ impl Inner {
                 duration_ms: None,
                 waveform: None,
                 thumbnail: None,
+                note: false,
             })
             .into_iter()
             .collect();

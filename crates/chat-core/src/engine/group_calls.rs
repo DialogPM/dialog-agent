@@ -707,7 +707,7 @@ impl Inner {
 
     fn group_call_info(&self, c: &GroupCall, ended: bool) -> GroupCallInfo {
         let (me, dev) = self.me_device().unwrap_or_default();
-        let relay_only = self.relay_only();
+        let relay_only = self.calls_relay_only();
         GroupCallInfo {
             group_id: c.group_id.clone(),
             conversation_id: c.conversation_id.clone(),
@@ -1094,10 +1094,10 @@ impl Inner {
             }
             data = json!({});
         }
-        // Our relay-only setting, or (when the server's setting asks for it) a pair with someone
+        // Our calls are relay-only, or (when the server's setting asks for it) a pair with someone
         // who is not our contact: only relay candidates leave, so they never learn our IP
         // address.
-        if self.relay_only() || self.relays_stranger(&req.account_id) {
+        if self.calls_relay_only() || self.relays_stranger(&req.account_id) {
             match req.kind.as_str() {
                 "offer" | "answer" => data = call_checks::relay_only_sdp_signal(&data),
                 "ice" => match call_checks::relay_only_ice_signal(&data) {
@@ -1604,7 +1604,7 @@ impl Inner {
                 device_id: device,
                 kind: kind.to_string(),
                 data,
-                relay: self.relay_only() || self.relays_stranger(from),
+                relay: self.calls_relay_only() || self.relays_stranger(from),
             },
         );
     }

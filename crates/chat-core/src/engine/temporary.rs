@@ -31,6 +31,7 @@ const TABLES: &[&str] = &[
     "outbox",
     "message_marks",
     "scheduled_messages",
+    "nearby_seen",
 ];
 
 impl Inner {
@@ -137,6 +138,7 @@ impl Inner {
             self.move_content_to_memory()?;
             self.move_media(&self.media_dir(), &self.temp_media_dir())?;
             self.db.borrow().kv_set_json("temporary_mode", &true)?;
+            self.forget_old_uploads(true)?;
             self.compact_database()?;
         } else {
             self.db.borrow().kv_set_json("temporary_mode", &false)?;
@@ -158,7 +160,8 @@ impl Inner {
         if let Ok(entries) = crate::platform::fs::read_dir(from) {
             for e in entries.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                if !name.starts_with("avatar-") {
+                // Avatars and the videos of the operator's notices are not part of any chat.
+                if !name.starts_with("avatar-") && !name.starts_with(super::operator::MEDIA_PREFIX) {
                     let _ = crate::platform::fs::rename(e.path(), to.join(&name));
                 }
             }
@@ -209,6 +212,7 @@ mod tests {
         "live_locations",
         "chat_sessions",
         "peer_sessions",
+        "nearby_seen",
     ];
 
     fn count(i: &Inner, table: &str) -> i64 {

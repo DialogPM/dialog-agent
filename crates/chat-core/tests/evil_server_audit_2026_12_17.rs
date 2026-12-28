@@ -665,6 +665,8 @@ async fn x400150f996_a_member_cannot_make_itself_admin_for_someone_not_yet_added
             AttestedMember { account: c_id.clone(), role: "member".into() },
         ]),
         join_proof: None,
+        removed: None,
+        readmitted: vec![],
     };
     send_raw(&bob, &c_id, Content::Group(forged)).await;
     marker(&bob, &acc[2], &carol, "bob's marker").await;
@@ -794,6 +796,8 @@ async fn f29afe56480_a_link_proof_does_not_bypass_admin_approval() {
         id: uuid::Uuid::new_v4().to_string(),
         members: None,
         join_proof: Some(chat_core::crypto::b64(chat_core::crypto::join_proof(&secret, &gid, &m_id))),
+        removed: None,
+        readmitted: vec![],
     };
     send_raw(&mallory, &acc[1].account_id, Content::Group(ctrl.clone())).await;
     send_raw(&mallory, &acc[0].account_id, Content::Group(ctrl)).await;

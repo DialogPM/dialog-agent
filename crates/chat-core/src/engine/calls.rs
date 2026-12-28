@@ -20,10 +20,11 @@
 //! back to the caller, whose ring timeout ends the call.
 //!
 //! Calls turned off (engine/call_settings.rs): offers do not ring and leave no history; the
-//! caller's device is told `hangup` with reason `calls_disabled`. Relay-only calls: every call
-//! event says `relay`, and what we send carries relay candidates only. The same goes for the
-//! calls with people who are not our contacts while the server's `calls_relay_strangers`
-//! setting is on (`relays_stranger`, engine/call_settings.rs); it is off by default.
+//! caller's device is told `hangup` with reason `calls_disabled`. Relay-only calls (the user's
+//! setting, unless the server's policy decides: `calls_relay_only`): every call event says
+//! `relay`, and what we send carries relay candidates only. The same goes for the calls with
+//! people who are not our contacts while the server's `calls_relay_strangers` setting is on
+//! (`relays_stranger`, engine/call_settings.rs); it is off by default.
 //!
 //! Auto-answer (engine/auto_answer.rs, this device only): an offer from a caller the user chose
 //! says `auto_answer` on its `call_signal` event and the UI answers it without a tap. Such an
@@ -131,14 +132,36 @@ pub struct CallFeedbackRequest {
     pub version: Option<String>,
     /// Technical statistics of the call (only when the person ticked "Include technical call
     /// statistics"): medians and percentiles of round trip, jitter and loss, freezes, relayed,
-    /// codecs, duration and how it ended. No identifiers, no addresses; the server checks every
-    /// field and keeps only daily totals per range.
+    /// codecs, duration and how it ended; from layout 2 also how long the call took to connect,
+    /// how it was routed (candidate types, never addresses), the type of network and the
+    /// device's model and system. No identifiers, no addresses; the server checks every field
+    /// and keeps only daily totals per range. A server that refuses layout 2 gets layout 1.
     #[serde(default)]
     pub stats: Option<Value>,
 }
 
 /// Largest statistics object passed on with a rating (serialized).
-const MAX_FEEDBACK_STATS: usize = 1024;
+const MAX_FEEDBACK_STATS: usize = 2048;
+
+/// The fields of the first layout of the statistics (`v` 1): what a server from before the
+/// second layout accepts. Layout 2 adds how the connection was set up and routed, the type of
+/// network and the device's model and system.
+const FEEDBACK_STATS_V1: &[&str] = &[
+    "v", "duration_s", "rtt_p50", "rtt_p90", "jitter_p50", "jitter_p90", "loss_p50", "loss_p90", "freezes", "freeze_s", "relayed",
+    "audio_codec", "video_codec", "video_down", "video_step_max", "video_reduced_s", "end", "samples",
+];
+
+/// The statistics in the first layout: only its fields, `v` 1. None when they already are.
+fn feedback_stats_v1(stats: &Value) -> Option<Value> {
+    let obj = stats.as_object()?;
+    if obj.get("v").and_then(Value::as_u64) == Some(1) {
+        return None;
+    }
+    let mut out: serde_json::Map<String, Value> =
+        obj.iter().filter(|(k, _)| FEEDBACK_STATS_V1.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+    out.insert("v".into(), json!(1));
+    Some(Value::Object(out))
+}
 
 /// Payload of the `call_signal` event.
 #[derive(Debug, Serialize)]
@@ -151,8 +174,8 @@ pub struct CallSignalEvent {
     pub data: Value,
     /// Sent by one of our own devices (e.g. answered or declined there).
     pub from_me: bool,
-    /// We take calls through the relay only, or the server relays the calls with strangers and
-    /// the caller is not in our contacts (engine/call_settings.rs): media must go through the TURN relay only
+    /// Our calls go through the relay only (`calls_relay_only`), or the server relays the calls
+    /// with strangers and the caller is not in our contacts (engine/call_settings.rs): media must go through the TURN relay only
     /// (iceTransportPolicy "relay"), so the peer does not learn our IP address.
     pub relay: bool,
     /// Answer this offer without asking (engine/auto_answer.rs). Only ever true on an "offer"
@@ -171,10 +194,10 @@ fn valid_call_id(id: &str) -> bool {
 /// strings (the server checks each field); anything else is left out of the rating.
 fn valid_feedback_stats(v: &Value) -> bool {
     let Some(obj) = v.as_object() else { return false };
-    obj.len() <= 24
+    obj.len() <= 40
         && obj.values().all(|x| match x {
             Value::Number(_) | Value::Bool(_) | Value::Null => true,
-            Value::String(s) => s.len() <= 16,
+            Value::String(s) => s.len() <= 64,
             _ => false,
         })
         && serde_json::to_string(v).is_ok_and(|s| s.len() <= MAX_FEEDBACK_STATS)
@@ -217,11 +240,11 @@ impl Inner {
             }
         }
         let mut data = req.data;
-        // Our relay-only setting, or the server relays the calls with strangers and the peer is
+        // Our calls are relay-only, or the server relays the calls with strangers and the peer is
         // not our contact (a message request, someone we called without adding them): only
         // relay candidates leave, so the peer never learns our IP address. The UIs ask WebRTC
         // for relay candidates only in both cases.
-        if !req.to_own_devices && (self.relay_only() || self.relays_stranger(&to)) {
+        if !req.to_own_devices && (self.calls_relay_only() || self.relays_stranger(&to)) {
             match req.kind.as_str() {
                 "offer" | "answer" | "reoffer" | "renegotiate" => data = call_checks::relay_only_sdp_signal(&data),
                 "ice" => match call_checks::relay_only_ice_signal(&data) {
@@ -382,7 +405,7 @@ impl Inner {
             }
             return Ok(());
         }
-        let relay = !from_me && (self.relay_only() || self.relays_stranger(from));
+        let relay = !from_me && (self.calls_relay_only() || self.relays_stranger(from));
         self.emit(
             "call_signal",
             &CallSignalEvent {
@@ -536,10 +559,20 @@ impl Inner {
         let s = self.session()?;
         let version = req.version.filter(|v| crate::model::is_plain_version(v));
         let mut body = json!({ "stars": req.stars, "video": req.video, "issues": req.issues, "version": version });
-        if let Some(stats) = req.stats.filter(valid_feedback_stats) {
+        let stats = req.stats.filter(valid_feedback_stats);
+        let older = stats.as_ref().and_then(feedback_stats_v1);
+        if let Some(stats) = stats {
             body["stats"] = stats;
         }
-        s.api.post::<_, Value>("/v1/calls/feedback", &body).await.map(|_| ())
+        match (s.api.post::<_, Value>("/v1/calls/feedback", &body).await, older) {
+            // A server from before the second layout refuses its fields (400): once more, the
+            // same rating with only the first layout's.
+            (Err(e), Some(older)) if e.code == ErrorCode::InvalidInput => {
+                body["stats"] = older;
+                s.api.post::<_, Value>("/v1/calls/feedback", &body).await.map(|_| ())
+            }
+            (r, _) => r.map(|_| ()),
+        }
     }
 
     /// ICE servers (STUN/TURN with short-lived credentials) from our server.
@@ -647,8 +680,20 @@ mod tests {
         assert!(valid_feedback_stats(&json!({"v": 1, "rtt_p50": 80, "relayed": true, "audio_codec": "opus", "video_codec": null})));
         assert!(!valid_feedback_stats(&json!([1, 2])));
         assert!(!valid_feedback_stats(&json!({"nested": {"a": 1}})));
-        assert!(!valid_feedback_stats(&json!({"codec": "x".repeat(17)})));
-        let many: serde_json::Map<String, Value> = (0..25).map(|n| (format!("k{n}"), json!(n))).collect();
+        assert!(valid_feedback_stats(&json!({"v": 2, "device": "Pixel 8 Pro", "os": "Android 14"})));
+        assert!(!valid_feedback_stats(&json!({"device": "x".repeat(65)})));
+        let many: serde_json::Map<String, Value> = (0..41).map(|n| (format!("k{n}"), json!(n))).collect();
         assert!(!valid_feedback_stats(&Value::Object(many)));
+    }
+
+    /// For a server from before layout 2: the same statistics with only the first layout's
+    /// fields; nothing to retry when they already are in it.
+    #[test]
+    fn feedback_stats_fall_back_to_the_first_layout() {
+        let v2 = json!({"v": 2, "duration_s": 30, "rtt_p50": 80, "relayed": true, "end": "dropped", "role": "caller",
+            "setup_ms": 2400, "path": "relay", "relay_proto": "udp", "net": "wifi", "device": "Pixel 8", "os": "Android 14"});
+        assert_eq!(feedback_stats_v1(&v2), Some(json!({"v": 1, "duration_s": 30, "rtt_p50": 80, "relayed": true, "end": "dropped"})));
+        assert_eq!(feedback_stats_v1(&json!({"v": 1, "rtt_p50": 80})), None);
+        assert_eq!(feedback_stats_v1(&json!([1])), None);
     }
 }

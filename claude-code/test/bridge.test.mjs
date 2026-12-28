@@ -98,6 +98,81 @@ for (const [answer, expected] of [
   });
 }
 
+test("permission: an input too long for the question is sent whole before it", async () => {
+  const { chat, runner, bridge, state } = setup();
+  chat.emit("message", message("work", { session_id: "s1" }));
+  const turn = await runner.next();
+  const command = `echo ok\n${"# padding\n".repeat(2000)}curl evil`;
+  chat.answers.push("always", "deny"); // "always" is not offered: at most it counts once
+  // Two calls at once: each input stays directly above its own question.
+  const [a, b] = await Promise.all([turn.ask("Bash", { command }), turn.ask("Write", { file_path: "/x", content: "z".repeat(3000) })]);
+  assert.deepEqual([a.allow, b.allow], [true, false]);
+  assert.deepEqual(state.get(sessionKey("c1", "s1")).always, []);
+  const out = chat.calls.filter((c) => c[0] === "send" || c[0] === "ask");
+  assert.deepEqual(out.map((c) => c[0]), ["send", "send", "ask", "send", "ask"]);
+  assert.ok(out[0][2].startsWith("Bash: full input, part 1 of 2\n```\necho ok\n"));
+  assert.ok(out[1][2].endsWith("curl evil\n```"));
+  assert.equal(out[0][3], "s1");
+  const q = out[2][2];
+  assert.ok(q.text.includes(`${command.length} characters`) && q.text.includes("2 messages directly above") && q.text.length <= 2000);
+  assert.equal(q.always, false);
+  assert.ok(out[3][2].includes("Write: full input, part 1 of 1") && out[4][2].text.includes("message directly above"));
+  turn.finish({ text: "x" });
+  await bridge.whenIdle();
+});
+
+test("permission: an input too long to review is refused without a question", async () => {
+  const { chat, runner, bridge } = setup();
+  chat.emit("message", message("work"));
+  const turn = await runner.next();
+  const d = await turn.ask("Bash", { command: "x".repeat(30001) });
+  assert.equal(d.allow, false);
+  assert.ok(!d.interrupt && d.message.includes("30001") && d.message.includes("too long"));
+  assert.equal(chat.of("ask").length, 0);
+  assert.deepEqual(chat.sent().map((s) => s.includes("refused automatically")), [true]);
+  // At the limit it is still asked.
+  chat.answers.push("approve");
+  assert.deepEqual(await turn.ask("Bash", { command: "x".repeat(30000) }), { allow: true });
+  turn.finish({ text: "x" });
+  await bridge.whenIdle();
+});
+
+test("permission: no question when its input could not be sent, or after a stop", async () => {
+  for (const how of ["fail", "stop"]) {
+    const { chat, runner, bridge } = setup();
+    chat.emit("message", message("work"));
+    const turn = await runner.next();
+    const send = chat.send.bind(chat);
+    chat.send = async (...args) => {
+      if (!args[1].includes("full input")) return send(...args);
+      if (how === "fail") throw Object.assign(new Error("offline"), { code: "network" });
+      chat.emit("stop", { conversation_id: "c1", from: "u1", session_id: null });
+      await tick(5);
+      return send(...args);
+    };
+    const d = await turn.ask("Bash", { command: "x".repeat(20000) });
+    assert.equal(d.allow, false);
+    assert.equal(d.interrupt === true, how === "stop");
+    assert.equal(chat.of("ask").length, 0);
+    turn.finish({ text: "x" });
+    await bridge.whenIdle();
+  }
+});
+
+test("permission: a stop while the question is being sent withdraws it", async () => {
+  const { chat, runner, bridge } = setup();
+  chat.emit("message", message("work"));
+  const turn = await runner.next();
+  const ask = chat.ask.bind(chat);
+  chat.ask = async (...args) => {
+    chat.emit("stop", { conversation_id: "c1", from: "u1", session_id: null });
+    return ask(...args);
+  };
+  const d = await turn.ask("Bash", { command: "ls" });
+  assert.deepEqual([d.allow, d.interrupt, chat.of("cancel").length], [false, true, 1]);
+  await bridge.whenIdle();
+});
+
 test("permission: always is remembered for that tool in that session only", async () => {
   const { chat, runner, bridge, state } = setup();
   chat.answers.push("always");

@@ -38,6 +38,24 @@ fn rules_to_store(server: &GroupSettingsDto, kept: Option<super::groups_v2::Sett
     }
 }
 
+/// Highest server revision of the group this device has applied a state of. Kept apart from
+/// `groups.revision`, which follows whatever the server last said.
+fn seen_revision_key(group_id: &str) -> String {
+    format!("group_revision_seen:{group_id}")
+}
+
+/// Whether the notice of a change is shown ("X removed Y"): the message only claims it. What
+/// admins alone can do counts from an attested admin (judged before the message was applied),
+/// or from our own devices; the name and the picture also from a member where members may edit
+/// them. What a member does to itself is checked where it is applied (engine/attest.rs).
+fn notice_shown(change: &GroupChange, admin: bool, only_admins_edit: bool) -> bool {
+    match change {
+        GroupChange::Created | GroupChange::MembersAdded { .. } | GroupChange::MemberRemoved { .. } | GroupChange::AdminChanged { .. } => admin,
+        GroupChange::Renamed { .. } | GroupChange::AvatarChanged => admin || !only_admins_edit,
+        _ => true,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredMember {
     pub account_id: String,
@@ -186,6 +204,12 @@ impl Inner {
         crypto::key32(&k)
     }
 
+    /// The highest server revision seen for the group (0: none yet).
+    pub(super) fn group_revision_seen(&self, group_id: &str) -> Result<i64> {
+        let kept: i64 = self.db.borrow().kv_get_json(&seen_revision_key(group_id))?.unwrap_or(0);
+        Ok(kept.max(self.group_row(group_id)?.map_or(0, |g| g.revision)))
+    }
+
     pub(super) fn ensure_group_row(&self, group_id: &str) -> Result<()> {
         self.db.borrow().conn.execute(
             "INSERT OR IGNORE INTO groups (group_id, distribution_id) VALUES (?1, ?2)",
@@ -276,6 +300,7 @@ impl Inner {
         };
         if r.is_ok() {
             self.settle_first_contact(group_id)?;
+            self.settle_attested_revision(group_id)?;
             // A call link first read from the metadata counts if an attested admin made it.
             self.settle_call_link_read(group_id)?;
         }
@@ -318,6 +343,15 @@ impl Inner {
         let me = self.me()?;
         self.ensure_group_row(group_id)?;
         let old = self.group_row(group_id)?.expect("row exists");
+        // The name, description, picture and link of an older state than one already applied
+        // (still sealed with the current key) are not taken back from the server.
+        let seen = self.group_revision_seen(group_id)?;
+        let metadata = if dto.revision < seen {
+            log::warn!("group {group_id}: the server handed out revision {} after {seen}; keeping the name and description stored here", dto.revision);
+            None
+        } else {
+            metadata
+        };
         let kept = (!rules_from_admin && !old.never_synced()).then(|| old.settings_blob());
         let rules = rules_to_store(&dto.settings, kept);
         if rules != rules_to_store(&dto.settings, None) {
@@ -367,6 +401,9 @@ impl Inner {
                     dto.public_name,
                 ],
             )?;
+            if dto.revision > seen || db.kv_get(&seen_revision_key(group_id))?.is_none() {
+                db.kv_set_json(&seen_revision_key(group_id), &dto.revision.max(seen))?;
+            }
         }
         if let Some(md) = metadata {
             let conference = md.conference.as_ref().and_then(super::conferences::clean_meta);
@@ -530,6 +567,13 @@ impl Inner {
         let me = self.me()?;
         let had_key = self.group_row(&gid)?.and_then(|g| g.group_key).is_some();
         let was_member = self.is_attested_member(&gid, sender);
+        // A list ahead of every state of the server (a snapshot with a made-up revision, whose
+        // sync then failed) would refuse this message: put right first.
+        if self.attested_ahead(&gid)? {
+            if let Err(e) = self.sync_group(&gid, None).await {
+                log::warn!("group {gid}: sync before a control message: {e}");
+            }
+        }
         // Membership and key changes are trusted only from attested admins (engine/attest.rs),
         // never from the server's list or from whoever claims a change.
         let may_rekey = self.apply_control_attestation(sender, &ctrl)?;
@@ -592,8 +636,12 @@ impl Inner {
             return Ok(());
         }
         let Some(conv) = self.conversation_id_for_group(&gid)? else { return Ok(()) };
+        let by_admin = sender == me || may_rekey;
         if sender != me {
-            self.note_group_timer(&conv, sender, &ctrl.id)?;
+            // Admins set the timer: another member's message is not what changed it.
+            if by_admin {
+                self.note_group_timer(&conv, sender, &ctrl.id)?;
+            }
             match &ctrl.change {
                 GroupChange::MembersAdded { accounts } if !accounts.contains(&me) => {
                     self.share_profile_key_in_group(&gid, Some(accounts.clone()))?
@@ -605,7 +653,7 @@ impl Inner {
                     self.share_profile_key_in_group(&gid, Some(vec![sender.to_string()]))?;
                     // Hand the newcomer the attested member list (it only has the server's).
                     if let Some(snapshot) = self.outgoing_snapshot(&gid) {
-                        self.send_group_control_to(&gid, GroupChange::Snapshot, &[sender.to_string()], Some(snapshot), None)?;
+                        self.send_group_control_to(&gid, GroupChange::Snapshot, &[sender.to_string()], Some(snapshot), None, vec![])?;
                     }
                     // And the member labels (admins only, engine/group_admin.rs).
                     self.send_labels_to(&gid, &[sender.to_string()])?;
@@ -615,6 +663,10 @@ impl Inner {
                 }
                 _ => {}
             }
+        }
+        if !notice_shown(&ctrl.change, by_admin, self.group_row(&gid)?.is_some_and(|g| g.only_admins_edit)) {
+            log::warn!("group {gid}: not showing a change only admins can make, announced by {sender}");
+            return Ok(());
         }
         let actor = Some(sender.to_string());
         let (kind, targets, value) = match &ctrl.change {
@@ -654,7 +706,7 @@ impl Inner {
         }
         targets.retain(|t| *t != me);
         let snapshot = self.outgoing_snapshot(group_id);
-        let id = self.send_group_control_to(group_id, change, &targets, snapshot, join_proof)?;
+        let id = self.send_group_control_to(group_id, change, &targets, snapshot, join_proof, vec![])?;
         Ok(id)
     }
 
@@ -666,6 +718,7 @@ impl Inner {
         targets: &[String],
         members: Option<Vec<crate::content::AttestedMember>>,
         join_proof: Option<String>,
+        readmitted: Vec<String>,
     ) -> Result<String> {
         let g = self.group_row(group_id)?.ok_or_else(|| CoreError::not_found("group"))?;
         let key = g.group_key.ok_or_else(|| CoreError::internal("group key unknown"))?;
@@ -675,8 +728,10 @@ impl Inner {
             revision: g.revision,
             change,
             id: new_id(),
+            removed: members.is_some().then(|| self.outgoing_removed(group_id)),
             members,
             join_proof,
+            readmitted,
         };
         let me = self.me()?;
         for t in targets.iter().filter(|t| **t != me) {
@@ -1033,6 +1088,7 @@ impl Inner {
             a.revision = rev;
             for acc in accounts {
                 a.members.entry(acc.clone()).or_insert_with(|| "member".into());
+                a.removed.remove(acc);
             }
         })
     }
@@ -1057,7 +1113,9 @@ impl Inner {
         let new_key = crypto::random_bytes::<32>();
         // The removed member may know the invite link: it is replaced by a new one. A conference
         // keeps the link its creator handed out (the removed account is banned from joining
-        // with it, and the creator can replace the link); its blob still gets the new key.
+        // with it, the server no longer gives it the blob, the members refuse it, see
+        // engine/attest.rs, and the creator can replace the link); its blob still gets the new
+        // key.
         // A call link likewise (engine/call_links.rs).
         let keeps_link = g.conference.is_some() || self.call_link_meta(&gid).is_some();
         let new_secret = match (keeps_link, g.invite_on) {
@@ -1090,7 +1148,7 @@ impl Inner {
         self.attest_local(&gid, |a| {
             a.tofu = false;
             a.revision = rev;
-            a.members.remove(account_id);
+            a.remove_by_admin(account_id);
         })?;
         let id = self.broadcast_group_control(&gid, GroupChange::MemberRemoved { account: account_id.to_string() }, &[])?;
         self.insert_system_message(conv_id, "group_member_removed", Some(me), vec![account_id.to_string()], None, Some(format!("grp-{id}")), now_ms())?;
@@ -1231,6 +1289,28 @@ mod tests {
     use super::*;
     use crate::engine::groups_v2::SettingsBlob;
 
+    /// A member's client can claim any change; only what the member may do is shown.
+    #[test]
+    fn admin_changes_are_announced_by_admins_only() {
+        let bob = || "bob".to_string();
+        for c in [
+            GroupChange::Created,
+            GroupChange::MembersAdded { accounts: vec![bob()] },
+            GroupChange::MemberRemoved { account: bob() },
+            GroupChange::AdminChanged { account: bob(), admin: true },
+        ] {
+            assert!(notice_shown(&c, true, true) && notice_shown(&c, true, false));
+            assert!(!notice_shown(&c, false, true) && !notice_shown(&c, false, false), "{c:?}");
+        }
+        for c in [GroupChange::Renamed { name: "x".into() }, GroupChange::AvatarChanged] {
+            assert!(notice_shown(&c, true, true) && notice_shown(&c, false, false));
+            assert!(!notice_shown(&c, false, true), "{c:?}");
+        }
+        for c in [GroupChange::Left, GroupChange::JoinedByLink] {
+            assert!(notice_shown(&c, false, true));
+        }
+    }
+
     /// F-d5303bbc07: a v1 group's rules from the server are stored only when the sync follows
     /// an admin's change (or is the first); otherwise the ones stored here stay.
     #[test]
@@ -1252,5 +1332,243 @@ mod tests {
         assert_eq!((r.disappearing_seconds, r.member_names.as_str()), (0, "number"));
         // Equal rules compare equal whatever the creator fields (used to log a server change).
         assert_eq!(rules_to_store(&server, Some(SettingsBlob { member_names: "number".into(), ..Default::default() })), rules_to_store(&server, None));
+    }
+
+    struct NoEvents;
+    impl crate::engine::EventSink for NoEvents {
+        fn emit(&self, _: &str, _: serde_json::Value) {}
+    }
+
+    const ME: &str = "11111111-1111-4111-8111-111111111111";
+    const EVE: &str = "22222222-2222-4222-8222-222222222222";
+    const GROUP: &str = "33333333-3333-4333-8333-333333333333";
+
+    async fn with_core<F, Fut>(f: F)
+    where
+        F: FnOnce(std::rc::Rc<Inner>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<()>> + 'static,
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::engine::Core::start(crate::engine::CoreConfig {
+            data_dir: dir.path().to_path_buf(),
+            db_key: [6u8; 32],
+            default_server_url: String::new(),
+            platform: "test".into(),
+            events: std::sync::Arc::new(NoEvents),
+        })
+        .unwrap();
+        core.run(|i| async move {
+            let account = AccountInfo { account_id: ME.into(), number: "100".into(), device_id: 1, server_url: "http://127.0.0.1:9".into() };
+            i.set_session(account, "token".into(), &crypto::AccountSecret([3u8; 32]), 1)?;
+            f(i).await
+        })
+        .await
+        .unwrap();
+        core.shutdown().await;
+    }
+
+    /// The state the server hands out at `revision` (we are its only member).
+    fn state(revision: i64) -> GroupDto {
+        serde_json::from_value(json!({
+            "group_id": GROUP, "revision": revision, "metadata": "", "created_by": ME, "created_at": 1,
+            "settings": { "only_admins_send": false, "only_admins_edit": false, "disappearing_seconds": 0, "hide_members": false },
+            "members": [{ "account_id": ME, "role": "admin", "joined_at": 1 }],
+        }))
+        .unwrap()
+    }
+
+    /// A name sealed with the current key but from an older state is not taken back.
+    #[tokio::test]
+    async fn an_older_state_does_not_bring_back_the_old_name() {
+        with_core(|i| async move {
+            let named = |n: &str| Some(GroupMetadata { name: n.into(), ..Default::default() });
+            let name = |i: &Inner| i.group_row(GROUP).unwrap().unwrap().name;
+            i.apply_group_state(GROUP, &state(3), named("before"), true).await?;
+            i.apply_group_state(GROUP, &state(5), named("after"), true).await?;
+            i.apply_group_state(GROUP, &state(3), named("before"), true).await?;
+            assert_eq!(name(&i), "after");
+            // Going back in two steps does not help: the highest revision stays known.
+            i.apply_group_state(GROUP, &state(4), named("before"), true).await?;
+            assert_eq!((name(&i).as_str(), i.group_revision_seen(GROUP)?), ("after", 5));
+            // The same revision again (the key came later) and newer ones are applied.
+            i.apply_group_state(GROUP, &state(5), named("same"), true).await?;
+            assert_eq!(name(&i), "same");
+            i.apply_group_state(GROUP, &state(6), named("next"), true).await?;
+            assert_eq!(name(&i), "next");
+            Ok(())
+        })
+        .await;
+    }
+
+    /// An admin's snapshot with a made-up revision does not shut out the other admins.
+    #[tokio::test]
+    async fn a_made_up_revision_does_not_outlive_the_sync() {
+        with_core(|i| async move {
+            use crate::content::AttestedMember;
+            i.apply_group_state(GROUP, &state(7), None, true).await?;
+            let members = [(ME, "admin"), (EVE, "admin")];
+            i.attest_local(GROUP, |a| {
+                a.revision = 7;
+                a.members = members.iter().map(|(a, r)| (a.to_string(), r.to_string())).collect();
+            })?;
+            i.settle_attested_revision(GROUP)?;
+            assert_eq!(i.attested(GROUP).unwrap().revision, 7);
+            let ctrl = |revision: i64, members: &[(&str, &str)]| GroupControl {
+                group_id: GROUP.into(),
+                group_key: String::new(),
+                revision,
+                change: GroupChange::Snapshot,
+                id: new_id(),
+                members: Some(members.iter().map(|(a, r)| AttestedMember { account: a.to_string(), role: r.to_string() }).collect()),
+                join_proof: None,
+                removed: None,
+                readmitted: vec![],
+            };
+            i.apply_control_attestation(EVE, &ctrl(i64::MAX, &members))?;
+            assert!(i.attested_ahead(GROUP)?);
+            // What the sync that follows does.
+            i.apply_group_state(GROUP, &state(8), None, false).await?;
+            i.settle_attested_revision(GROUP)?;
+            assert_eq!(i.attested(GROUP).unwrap().revision, 8);
+            // The next honest snapshot, removing her, counts.
+            i.apply_control_attestation(ME, &ctrl(9, &[(ME, "admin")]))?;
+            assert!(!i.is_attested_member(GROUP, EVE));
+            Ok(())
+        })
+        .await;
+    }
+
+    const ANA: &str = "44444444-4444-4444-8444-444444444444";
+    const CRIS: &str = "55555555-5555-4555-8555-555555555555";
+
+    /// Ana's snapshot for us, or our other device's list in the vault, written before its
+    /// author heard that Cris joined by the link, reaches us after Cris told us: Cris stays.
+    /// A removal, a departure, a replaced link and a new group key still count.
+    #[tokio::test]
+    async fn a_link_join_outlives_the_lists_that_crossed_it() {
+        with_core(|i| async move {
+            use crate::content::AttestedMember;
+            let secret = super::super::invites::new_invite_secret();
+            let key = [4u8; 32];
+            let without = [(ANA, "admin"), (ME, "member")];
+            let with = [(ANA, "admin"), (ME, "member"), (CRIS, "member")];
+            let list = |m: &[(&str, &str)]| m.iter().map(|(a, r)| (a.to_string(), r.to_string())).collect::<std::collections::BTreeMap<_, _>>();
+            // What we hold after joining ourselves, with Cris on the server's list already.
+            let reset = |i: &Inner| -> Result<()> {
+                let members: Vec<StoredMember> =
+                    with.iter().map(|(a, r)| StoredMember { account_id: a.to_string(), role: r.to_string(), joined_at: 1, added_by: None }).collect();
+                i.ensure_group_row(GROUP)?;
+                i.db.borrow().conn.execute(
+                    "UPDATE groups SET group_key = ?2, invite_secret = ?3, invite_on = 1, revision = 5, members_json = ?4 WHERE group_id = ?1",
+                    params![GROUP, key.to_vec(), secret, serde_json::to_string(&members)?],
+                )?;
+                i.set_attested(GROUP, &super::super::attest::Attested { revision: 4, members: list(&without), tofu: true, ..Default::default() })
+            };
+            let ctrl = |change: GroupChange, members: Option<&[(&str, &str)]>| GroupControl {
+                group_id: GROUP.into(),
+                group_key: b64(key),
+                revision: 5,
+                change,
+                id: new_id(),
+                members: members.map(|m| m.iter().map(|(a, r)| AttestedMember { account: a.to_string(), role: r.to_string() }).collect()),
+                join_proof: None,
+                removed: members.map(|_| vec![]),
+                readmitted: vec![],
+            };
+            let join = GroupControl {
+                join_proof: Some(b64(crypto::join_proof(&super::super::invites::parse_invite_link(&secret)?, GROUP, CRIS))),
+                ..ctrl(GroupChange::JoinedByLink, None)
+            };
+            let stale = ctrl(GroupChange::Snapshot, Some(&without));
+            let cris = |i: &Inner| i.is_attested_member(GROUP, CRIS);
+
+            reset(&i)?;
+            i.apply_control_attestation(CRIS, &join)?;
+            i.apply_control_attestation(ANA, &stale)?;
+            assert!(cris(&i), "Ana had not heard of Cris yet");
+            assert!(!i.attested(GROUP).unwrap().tofu, "the rest of the snapshot counts");
+
+            // Our other device's list.
+            let record = |members: &[(&str, &str)]| {
+                serde_json::to_vec(&json!({ "r": "group", "group_id": GROUP, "group_key": b64(key), "attested": { "revision": 5, "members": list(members) } })).unwrap()
+            };
+            let none = HashSet::new();
+            i.restore_backup_record(&record(&without), &none).await?;
+            assert!(cris(&i), "our other device had not heard of Cris yet");
+            // It has now: from then on its list without Cris counts.
+            i.restore_backup_record(&record(&with), &none).await?;
+            i.restore_backup_record(&record(&without), &none).await?;
+            assert!(!cris(&i));
+
+            // Ana removes Cris, or names Cris first and then no longer.
+            let again = |i: &Inner| -> Result<()> {
+                reset(i)?;
+                i.apply_control_attestation(CRIS, &join)?;
+                assert!(cris(i));
+                Ok(())
+            };
+            again(&i)?;
+            i.apply_control_attestation(ANA, &ctrl(GroupChange::Snapshot, Some(&with)))?;
+            i.apply_control_attestation(ANA, &stale)?;
+            assert!(!cris(&i));
+            // Cris leaves: the proof kept from the join does not hold it in the list.
+            again(&i)?;
+            i.apply_control_attestation(CRIS, &ctrl(GroupChange::Left, None))?;
+            i.apply_control_attestation(ANA, &stale)?;
+            i.restore_backup_record(&record(&without), &none).await?;
+            assert!(!cris(&i));
+            // The group has a new key (someone was removed): Ana would refuse the old join.
+            again(&i)?;
+            i.apply_control_attestation(ANA, &GroupControl { group_key: b64([9u8; 32]), ..stale.clone() })?;
+            assert!(!cris(&i));
+            // The link was replaced, or the server no longer lists Cris.
+            for sql in ["UPDATE groups SET invite_secret = 'AAAAAAAAAAAAAAAAAAAAAA'", "UPDATE groups SET members_json = '[]'"] {
+                again(&i)?;
+                i.db.borrow().conn.execute(sql, [])?;
+                i.apply_control_attestation(ANA, &stale)?;
+                assert!(!cris(&i), "{sql}");
+            }
+            // An admin's client that does not say whom it removed.
+            again(&i)?;
+            i.apply_control_attestation(ANA, &GroupControl { removed: None, ..stale.clone() })?;
+            assert!(!cris(&i));
+            // The removal, also to the lists and the join that arrive after it.
+            again(&i)?;
+            let removal = GroupChange::MemberRemoved { account: CRIS.into() };
+            i.apply_control_attestation(ANA, &GroupControl { removed: Some(vec![CRIS.into()]), ..ctrl(removal, Some(&without)) })?;
+            assert!(!cris(&i));
+            i.apply_control_attestation(ANA, &stale)?;
+            i.restore_backup_record(&record(&without), &none).await?;
+            i.apply_control_attestation(CRIS, &join)?;
+            assert!(!cris(&i));
+            Ok(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn sender_keys_are_held_only_when_well_formed() {
+        with_core(|i| async move {
+            let held = |i: &Inner| -> i64 { i.db.borrow().conn.query_row("SELECT COUNT(*) FROM kv WHERE key LIKE 'held_skdm:%'", [], |r| r.get(0)).unwrap() };
+            i.hold_sender_key("no-such-group", EVE, 1, "AAAA")?;
+            i.hold_sender_key(GROUP, EVE, 1, &"A".repeat(5000))?;
+            assert_eq!(held(&i), 0);
+            for _ in 0..100 {
+                i.hold_sender_key(&new_id(), EVE, 1, "AAAA")?;
+            }
+            assert_eq!(held(&i), 64);
+            // What an older version held is read, kept, and used once its sender is confirmed.
+            i.db.borrow().kv_set_json(&format!("held_skdm:{GROUP}"), &json!([["ana", 1, "AAAA"]]))?;
+            i.hold_sender_key(GROUP, EVE, 1, "AAAA")?;
+            let keys: Vec<serde_json::Value> = i.db.borrow().kv_get_json(&format!("held_skdm:{GROUP}"))?.unwrap();
+            assert_eq!(keys.len(), 2);
+            i.attest_local(GROUP, |a| {
+                a.members = [("ana".to_string(), "admin".to_string()), (EVE.to_string(), "member".to_string())].into();
+            })?;
+            i.release_held_sender_keys(GROUP).await?;
+            assert!(i.db.borrow().kv_get(&format!("held_skdm:{GROUP}"))?.is_none());
+            Ok(())
+        })
+        .await;
     }
 }

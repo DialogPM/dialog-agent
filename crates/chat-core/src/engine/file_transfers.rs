@@ -189,9 +189,10 @@ fn is_final(status: &str) -> bool {
 }
 
 impl Inner {
-    /// This transfer may open a direct connection from here: always, unless calls are relay-only
-    /// and the user did not agree for this transfer.
-    fn transfer_may_go_direct(&self, transfer_id: &str) -> bool {
+    /// This transfer may open a direct connection from here: always, unless the user's own
+    /// relay-only setting is on (whatever the server's policy for calls) and they did not agree
+    /// for this transfer.
+    pub(super) fn transfer_may_go_direct(&self, transfer_id: &str) -> bool {
         !self.relay_only() || self.transfer_locals().ok().and_then(|mut l| l.remove(transfer_id)).is_some_and(|l| l.direct_ok)
     }
 

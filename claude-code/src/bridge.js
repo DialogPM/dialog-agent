@@ -6,7 +6,7 @@ import fs from "node:fs/promises";
 import { constants as FS } from "node:fs";
 import path from "node:path";
 import { strings, TO_CLAUDE } from "./strings.js";
-import { MAX_QUESTION, describeInput, oneLine, sanitizeFileName, shorten, splitText } from "./util.js";
+import { MAX_QUESTION, MAX_REVIEW, describeInput, oneLine, reviewParts, sanitizeFileName, splitText } from "./util.js";
 
 export const INBOX = ".dialog-inbox";
 
@@ -311,20 +311,53 @@ export class Bridge {
       return { allow: true };
     }
     const head = this.#s.ask(tool);
-    const text = shorten(`${head}\n\n${describeInput(tool, input, MAX_QUESTION - head.length - 2)}`.trim(), MAX_QUESTION);
+    // The person approves only what they can read in full: in the question when it fits, else
+    // in messages right before it, else not at all.
+    const full = describeInput(tool, input);
+    if (full.length > MAX_REVIEW) {
+      this.#log("info", `refused ${tool}: its input is too long to review`);
+      await this.#say(conv, sid, this.#s.tooLong(tool, full.length));
+      return { allow: false, message: TO_CLAUDE.tooLong(full.length, MAX_REVIEW) };
+    }
+    let text = `${head}\n\n${full}`.trim();
+    /** @type {string[]} */
+    let parts = [];
+    if (text.length > MAX_QUESTION) {
+      parts = reviewParts(full);
+      text = `${head}\n\n${this.#s.inputAbove(full.length, parts.length)}`;
+    }
+    // A long input is approved once, never for every later use.
+    const always = parts.length === 0;
+    const gone = () => turn.stopped || opts.signal?.aborted;
     const before = turn.status;
     turn.status = oneLine(`${this.#s.waiting}: ${tool}`);
     this.#chat.working(conv, turn.status).catch(() => {});
     let id;
     try {
       /** @type {Record<string, unknown>} */
-      const request = { text, kind: "confirm", always: true, expiresIn: this.#config.requestTimeout };
+      const request = { text, kind: "confirm", always, expiresIn: this.#config.requestTimeout };
       if (sid) request.sessionId = sid;
-      id = await this.#chat.ask(conv, request);
+      // In the turn's order of sending, so that nothing of another tool call comes between the
+      // input and its question. A part that cannot be sent means no question.
+      const asked = turn.out.then(async () => {
+        for (const [i, part] of parts.entries()) {
+          if (gone()) return null;
+          await this.#chat.send(conv, `${this.#s.fullInput(tool, i + 1, parts.length)}\n${part}`, sid ?? undefined);
+        }
+        return gone() ? null : this.#chat.ask(conv, request);
+      });
+      turn.out = asked.catch(() => {});
+      id = await asked;
     } catch (e) {
       this.#log("warn", `ask failed: ${e.code ?? e.message}`);
       turn.status = before;
       return { allow: false, message: `The permission question could not be sent (${e.code ?? "error"}).` };
+    }
+    if (id === null || gone()) {
+      // Stopped while the question was on its way.
+      if (id !== null) this.#chat.cancel(id).catch(() => {});
+      turn.status = before;
+      return { allow: false, message: TO_CLAUDE.cancelled, interrupt: true };
     }
     turn.requests.add(id);
     const abort = () => this.#chat.cancel(id).catch(() => {});
@@ -348,7 +381,7 @@ export class Bridge {
     const options = outcome.options ?? [];
     const answered = outcome.state === "answered";
     this.#log("info", `permission ${tool}: ${answered ? options.join(",") : outcome.state}`);
-    if (answered && (outcome.always === true || options.includes("always"))) {
+    if (always && answered && (outcome.always === true || options.includes("always"))) {
       this.#state.addAlways(key, tool);
       return { allow: true };
     }

@@ -412,7 +412,7 @@ mod tests {
     /// The member list the admins confirmed end to end (engine/attest.rs).
     fn attest(i: &Inner, members: &[(&str, &str)]) {
         let members = members.iter().map(|(a, r)| (a.to_string(), r.to_string())).collect();
-        i.db.borrow().kv_set_json(&format!("group_attested:{GROUP}"), &crate::engine::attest::Attested { revision: 1, members, tofu: false }).unwrap();
+        i.db.borrow().kv_set_json(&format!("group_attested:{GROUP}"), &crate::engine::attest::Attested { revision: 1, members, ..Default::default() }).unwrap();
     }
 
     fn insert_message(i: &Inner, conv: &str, id: &str, sender: &str, sent_at: i64, expires_at: Option<i64>) {

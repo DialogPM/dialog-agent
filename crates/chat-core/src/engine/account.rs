@@ -1,6 +1,7 @@
 //! Registration, login, recovery, keys and account settings.
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use libsignal_protocol::{
     kem, GenericSignedPreKey, KeyPair, KyberPreKeyId, KyberPreKeyRecord, PreKeyId, PreKeyRecord,
@@ -61,6 +62,34 @@ fn device_dto(platform: &str, registration_id: u32) -> DeviceDto {
 
 fn new_registration_id() -> u32 {
     rand::rng().random_range(1..16380)
+}
+
+/// How long each of the two attempts to unlink this device may take when signing out.
+const UNLINK_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// `DELETE /v1/devices/{device_id}` of the device `api` is signed in as, tried once more after
+/// a second when the server could not be reached. A phone that changed networks may still hold
+/// a dead connection: the second attempt opens a new one. "Unauthorized" means it is already
+/// unlinked (also when the first attempt arrived and only its answer was lost).
+async fn unlink_self(api: &ApiClient, device_id: u32, timeout: Duration) -> Result<()> {
+    let path = format!("/v1/devices/{device_id}");
+    let attempt = |api: ApiClient| {
+        let path = path.clone();
+        async move {
+            match crate::platform::rt::timeout(timeout, api.delete::<()>(&path, None)).await {
+                Ok(Err(e)) if e.code == ErrorCode::Unauthorized => Ok(()),
+                Ok(r) => r,
+                Err(_) => Err(CoreError::network("timed out")),
+            }
+        }
+    };
+    match attempt(api.clone()).await {
+        Err(e) if e.is_network() => {
+            crate::platform::rt::sleep(Duration::from_secs(1)).await;
+            attempt(ApiClient::new(&api.base, api.token().map(str::to_string))).await
+        }
+        r => r,
+    }
 }
 
 impl Inner {
@@ -442,7 +471,7 @@ impl Inner {
         }
         if let Err(e) = self.upload_initial_keys().await {
             // Without keys nobody can message this device; undo the local login.
-            let _ = self.session()?.api.delete::<()>(&format!("/v1/devices/{}", self.session()?.account.device_id), None).await;
+            self.unlink_this_device().await;
             let _ = self.wipe_local("logout");
             return Err(e);
         }
@@ -473,10 +502,19 @@ impl Inner {
     }
 
     pub async fn logout(&self) -> Result<()> {
-        if let Ok(s) = self.session() {
-            let _ = s.api.delete::<()>(&format!("/v1/devices/{}", s.account.device_id), None).await;
-        }
+        self.unlink_this_device().await;
         self.wipe_local("logout")
+    }
+
+    /// Tells the server that this device is no longer one of the account's, before its data
+    /// (the token included) is deleted: afterwards nobody can, and the device would keep its
+    /// place in the account's device list. Best effort, for a bounded time: signing out works
+    /// without a network too. Without a session (signed out, or locked) it does nothing.
+    pub(super) async fn unlink_this_device(&self) {
+        let Ok(s) = self.session() else { return };
+        if let Err(e) = unlink_self(&s.api, s.account.device_id, UNLINK_TIMEOUT).await {
+            log::warn!("could not unlink this device on the server: {e}");
+        }
     }
 
     pub(super) fn stored_kdf(&self) -> Result<KdfParams> {
@@ -514,7 +552,7 @@ impl Inner {
         self.db.borrow().kv_set_json("kdf", &kdf)?;
         self.db.borrow().kv_set("wrapped_account_key", &new_wrapped)?;
         self.note_password_strength(new);
-        self.rewrap_local_key(new).await
+        self.relock_local_data(new).await
     }
 
     /// The password was changed on another device, so the local lock still uses the old one.
@@ -627,7 +665,7 @@ impl Inner {
         Ok(())
     }
 
-    fn new_signed_prekey(&self) -> Result<SignedKeyDto> {
+    pub(super) fn new_signed_prekey(&self) -> Result<SignedKeyDto> {
         let s = self.session()?;
         let id = self.db.borrow().next_counter("next_signed_prekey_id", rand::rng().random_range(1..1_000_000))? as u32;
         let mut rng = rand::rng();
@@ -647,7 +685,7 @@ impl Inner {
         Ok(SignedKeyDto { id, public_key: b64(kp.public_key.serialize()), signature: b64(&signature) })
     }
 
-    fn new_kyber_prekey(&self, last_resort: bool) -> Result<SignedKeyDto> {
+    pub(super) fn new_kyber_prekey(&self, last_resort: bool) -> Result<SignedKeyDto> {
         let s = self.session()?;
         let id = self.db.borrow().next_counter("next_kyber_prekey_id", rand::rng().random_range(1..1_000_000))? as u32;
         #[cfg(not(target_arch = "wasm32"))]
@@ -987,4 +1025,80 @@ fn reminder_key(name: &str) -> Result<String> {
         return Err(CoreError::invalid("invalid reminder name"));
     }
     Ok(format!("reminder_shown:{name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    /// A server that gives the n-th connection the n-th answer (None: it never answers), and
+    /// the last one to those after it. Returns its address and how many requests it got.
+    async fn server(answers: Vec<Option<&'static str>>) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(AtomicUsize::new(0));
+        let count = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                let answer = answers[n.min(answers.len() - 1)];
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let got = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..got]).to_string();
+                    assert!(req.starts_with("DELETE /v1/devices/3 "), "{req}");
+                    assert!(req.to_ascii_lowercase().contains("authorization: bearer the-token"), "{req}");
+                    match answer {
+                        Some(status) => {
+                            let _ = sock.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                });
+            }
+        });
+        (base, seen)
+    }
+
+    async fn unlink(answers: Vec<Option<&'static str>>) -> (Result<()>, usize) {
+        let (base, seen) = server(answers).await;
+        let api = ApiClient::new(&base, Some("the-token".into()));
+        let r = unlink_self(&api, 3, Duration::from_millis(500)).await;
+        (r, seen.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn signing_out_tells_the_server_again_after_a_failure() {
+        let (r, n) = unlink(vec![Some("204 No Content")]).await;
+        assert!(r.is_ok() && n == 1, "{r:?} {n}");
+        // No answer in time, or a server error: once more, on a new connection.
+        let (r, n) = unlink(vec![None, Some("204 No Content")]).await;
+        assert!(r.is_ok() && n == 2, "{r:?} {n}");
+        let (r, n) = unlink(vec![Some("503 Service Unavailable"), Some("204 No Content")]).await;
+        assert!(r.is_ok() && n == 2, "{r:?} {n}");
+        // The first attempt arrived, its answer did not: the token is refused by now.
+        let (r, n) = unlink(vec![None, Some("401 Unauthorized")]).await;
+        assert!(r.is_ok() && n == 2, "{r:?} {n}");
+        // An answer that trying again would not change.
+        let (r, n) = unlink(vec![Some("404 Not Found")]).await;
+        assert!(r.is_err() && n == 1, "{r:?} {n}");
+    }
+
+    #[tokio::test]
+    async fn signing_out_without_a_network_does_not_hang() {
+        let started = std::time::Instant::now();
+        let (r, n) = unlink(vec![None]).await;
+        assert!(r.is_err() && n == 2, "{r:?} {n}");
+        // Nobody listens on the port.
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let api = ApiClient::new(&format!("http://{gone}"), Some("the-token".into()));
+        assert!(unlink_self(&api, 3, Duration::from_millis(500)).await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+    }
 }

@@ -31,10 +31,12 @@ pub struct ConversationRow {
     pub accepted: bool,
     /// Screenshot notices (engine/screen_capture.rs).
     pub screenshot_notices: bool,
+    /// Marked as unread by hand (engine/mark_unread.rs).
+    pub marked_unread: bool,
 }
 
 const CONV_COLUMNS: &str = "id, kind, peer_account_id, group_id, muted_until, archived, pinned, \
-    disappearing_seconds, draft, unread_count, hidden, updated_at, accepted, screenshot_notices";
+    disappearing_seconds, draft, unread_count, hidden, updated_at, accepted, screenshot_notices, marked_unread";
 
 fn conv_from_row(r: &rusqlite::Row) -> rusqlite::Result<ConversationRow> {
     Ok(ConversationRow {
@@ -52,6 +54,7 @@ fn conv_from_row(r: &rusqlite::Row) -> rusqlite::Result<ConversationRow> {
         updated_at: r.get(11)?,
         accepted: r.get(12)?,
         screenshot_notices: r.get(13)?,
+        marked_unread: r.get(14)?,
     })
 }
 
@@ -182,6 +185,7 @@ impl Inner {
                 assistant: m.assistant.clone(),
                 prompt: prompt.map(|p| p.state),
                 poll: poll.is_some(),
+                note: !m.deleted && m.attachments.first().is_some_and(|a| a.note),
             }
         });
         let mut conv = Conversation {
@@ -226,6 +230,7 @@ impl Inner {
             notify_replies: false,
             ring_calls: None,
             read_incognito: self.read_incognito(&row.id),
+            marked_unread: row.marked_unread,
         };
         let n = self.chat_notify(&row.id);
         (conv.notify_mentions, conv.notify_replies, conv.ring_calls) = (n.mentions, n.replies, n.calls);

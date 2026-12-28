@@ -26,8 +26,7 @@ use serde::Deserialize;
 use super::send::Job;
 use super::Inner;
 use crate::content::{Content, ReuploadedAttachment, SyncMessage};
-use crate::crypto::{self, b64};
-use crate::error::{Context, CoreError, ErrorCode, Result};
+use crate::error::{CoreError, ErrorCode, Result};
 use crate::util::now_ms;
 
 const WINDOW_MS: i64 = 10 * 60_000;
@@ -166,15 +165,9 @@ impl Inner {
     }
 
     async fn reupload_for_devices(&self, sender: String, id: String, attachment: String, path: String, size: i64) -> Result<()> {
-        let mut plain = self.read_media_file(Path::new(&path)).await?;
-        if size >= 0 && plain.len() as i64 > size {
-            plain.truncate(size as usize);
-        }
-        let cap = 100 * 1024 * 1024;
-        let enc = crate::platform::rt::spawn_blocking(move || crypto::encrypt_attachment_padded(&plain, cap)).await.ctx("encrypt task")?;
-        let api = self.session()?.api.clone();
-        let cdn_id = api.upload_attachment(enc.ciphertext, "message").await?;
-        let upload = ReuploadedAttachment { cdn_id, key: b64(enc.key), digest: b64(enc.digest) };
+        let up = self.upload_media(Path::new(&path), u64::try_from(size).ok(), None).await?;
+        let up = up.ok_or_else(|| CoreError::internal("not uploaded"))?;
+        let upload = ReuploadedAttachment { cdn_id: up.cdn_id, key: up.key, digest: up.digest };
         self.enqueue(&Job::OwnDevices { content: Content::Sync(SyncMessage::AttachmentReupload { sender, id, attachment, upload }) })
     }
 

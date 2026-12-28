@@ -31,6 +31,9 @@ impl Inner {
     pub async fn reset_local_data_checked(&self, password: Option<&str>) -> Result<()> {
         if !self.locked.get() {
             self.require_password(password.unwrap_or_default()).await?;
+            // Unlocked, so there is a token to unlink the device with. (While locked there is
+            // none: the device stays in the account's list, as the dialogs say.)
+            self.unlink_this_device().await;
         }
         self.reset_local_data()
     }
@@ -162,7 +165,7 @@ impl Inner {
         if let Ok(entries) = crate::platform::fs::read_dir(self.media_dir()) {
             for e in entries.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                if !name.starts_with("avatar-") {
+                if !name.starts_with("avatar-") && !name.starts_with(super::operator::MEDIA_PREFIX) {
                     let _ = crate::platform::fs::remove_file(e.path());
                 }
             }

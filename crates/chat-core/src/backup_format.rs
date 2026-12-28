@@ -23,7 +23,7 @@
 //! size, then its bytes in chunks of at most [`MEDIA_CHUNK`]), and the end frame with the
 //! counts. Media is never held whole in memory, on either side.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -42,6 +42,8 @@ pub const MEDIA_CHUNK: usize = 1024 * 1024;
 /// Largest sealed frame a reader accepts (a record holds at most a few hundred KiB).
 const MAX_FRAME: usize = 4 * 1024 * 1024;
 const TAG: usize = 16;
+/// Largest end frame (a few numbers).
+const MAX_END: usize = 4096;
 
 pub const KIND_SUMMARY: u8 = 1;
 pub const KIND_RECORD: u8 = 2;
@@ -235,6 +237,38 @@ impl<R: Read> Reader<R> {
     }
 }
 
+/// The end frame of a finished backup, without opening the others: their lengths are in the
+/// clear, so they are stepped over. Tells what a file holds, whatever its size; that the rest
+/// of it is intact is not checked.
+pub fn read_end<R: Read + Seek>(backup_key: &[u8; 32], input: R) -> Result<(Header, End)> {
+    let mut r = Reader::new(backup_key, BufReader::new(input))?;
+    loop {
+        let mut len = [0u8; 4];
+        r.input.read_exact(&mut len).map_err(|_| corrupt())?;
+        let len = u32::from_be_bytes(len) as usize;
+        if !(TAG + 1..=MAX_FRAME).contains(&len) {
+            return Err(corrupt());
+        }
+        // Only a short frame can be the end one: opened when nothing follows it.
+        if len <= MAX_END {
+            let mut sealed = vec![0u8; len];
+            r.input.read_exact(&mut sealed).map_err(|_| corrupt())?;
+            if r.input.fill_buf()?.is_empty() {
+                let n = nonce(r.index);
+                let plain = r
+                    .cipher
+                    .decrypt(Nonce::from_slice(&n), Payload { msg: &sealed, aad: &aad(&r.header, r.index, true) })
+                    .map_err(|_| corrupt())?;
+                let body = plain.strip_prefix(&[KIND_END]).ok_or_else(corrupt)?;
+                return Ok((r.info, serde_json::from_slice(body).map_err(|_| corrupt())?));
+            }
+        } else {
+            r.input.seek_relative(len as i64)?;
+        }
+        r.index += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,6 +300,24 @@ mod tests {
         assert_eq!(frames.iter().map(|f| f.0).collect::<Vec<_>>(), vec![KIND_SUMMARY, KIND_RECORD, KIND_MEDIA_START, KIND_MEDIA_CHUNK, KIND_END]);
         assert_eq!(frames[3].1, b"abc");
         assert!(!data.windows(3).any(|w| w == b"abc"), "media in the clear");
+    }
+
+    #[test]
+    fn the_end_is_read_without_the_rest() {
+        let key = [3u8; 32];
+        let mut w = Writer::new(&key, 77, Vec::new()).unwrap();
+        w.raw(KIND_RECORD, b"{}").unwrap();
+        w.raw(KIND_MEDIA_CHUNK, &vec![1; MEDIA_CHUNK]).unwrap();
+        w.raw(KIND_RECORD, &vec![b' '; MAX_END]).unwrap();
+        let end = End { records: 2, messages: 1, media: 1 };
+        let data = w.finish(&end).unwrap();
+        let read = |key: &[u8; 32], data: &[u8]| read_end(key, std::io::Cursor::new(data.to_vec()));
+        let (h, got) = read(&key, &data).unwrap();
+        assert_eq!((h.created_at, got), (77, end));
+        assert!(read(&[4u8; 32], &data).is_err());
+        for cut in [0, 10, HEADER_LEN, HEADER_LEN + 3, data.len() / 2, data.len() - 1] {
+            assert!(read(&key, &data[..cut]).is_err(), "{cut}");
+        }
     }
 
     #[test]

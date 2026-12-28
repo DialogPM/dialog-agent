@@ -62,39 +62,8 @@ impl Inner {
         }
         let device = DeviceId::new(env.source_device as u8).map_err(|_| CoreError::internal("bad source device"))?;
         let sender = ProtocolAddress::new(env.source_account.clone(), device);
-        let local = s.local_address();
-
         let result: std::result::Result<Vec<u8>, SignalProtocolError> = match env.kind {
-            3 => match PreKeySignalMessage::try_from(&bytes[..]) {
-                Ok(m) => {
-                    let mut st1 = self.signal_store()?;
-                    let mut st2 = self.signal_store()?;
-                    let mut st3 = self.signal_store()?;
-                    let st4 = self.signal_store()?;
-                    let mut st5 = self.signal_store()?;
-                    message_decrypt_prekey(
-                        &m,
-                        &sender,
-                        &local,
-                        &mut st1,
-                        &mut st2,
-                        &mut st3,
-                        &st4,
-                        &mut st5,
-                        &mut rand::rng(),
-                    )
-                    .await
-                }
-                Err(e) => Err(e),
-            },
-            2 => match SignalMessage::try_from(&bytes[..]) {
-                Ok(m) => {
-                    let mut st1 = self.signal_store()?;
-                    let mut st2 = self.signal_store()?;
-                    message_decrypt_signal(&m, &sender, &local, &mut st1, &mut st2, &mut rand::rng()).await
-                }
-                Err(e) => Err(e),
-            },
+            2 | 3 => self.decrypt_pairwise(&sender, env.kind, &bytes).await?,
             7 => {
                 let mut st = self.signal_store()?;
                 group_decrypt(&bytes, &mut st, &sender).await
@@ -168,6 +137,10 @@ impl Inner {
                 }
             }
             Content::SenderKey { group_id, skdm } => {
+                if !crate::util::is_id(&group_id) {
+                    log::warn!("ignoring a sender key with a malformed group id from {}", env.source_account);
+                    return Ok(());
+                }
                 // Only from members an admin confirmed: a server-added account must not be
                 // able to post into the group.
                 if !self.is_attested_member(&group_id, &env.source_account) {
@@ -252,6 +225,48 @@ impl Inner {
             }
         }
         Ok(())
+    }
+
+    /// Decrypts a message to this device alone: a pre-key one (`kind` 3) or an ordinary one.
+    pub(super) async fn decrypt_pairwise(
+        &self,
+        sender: &ProtocolAddress,
+        kind: u8,
+        bytes: &[u8],
+    ) -> Result<std::result::Result<Vec<u8>, SignalProtocolError>> {
+        let local = self.session()?.local_address();
+        Ok(match kind {
+            3 => match PreKeySignalMessage::try_from(bytes) {
+                Ok(m) => {
+                    let mut st1 = self.signal_store()?;
+                    let mut st2 = self.signal_store()?;
+                    let mut st3 = self.signal_store()?;
+                    let st4 = self.signal_store()?;
+                    let mut st5 = self.signal_store()?;
+                    message_decrypt_prekey(
+                        &m,
+                        sender,
+                        &local,
+                        &mut st1,
+                        &mut st2,
+                        &mut st3,
+                        &st4,
+                        &mut st5,
+                        &mut rand::rng(),
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            },
+            _ => match SignalMessage::try_from(bytes) {
+                Ok(m) => {
+                    let mut st1 = self.signal_store()?;
+                    let mut st2 = self.signal_store()?;
+                    message_decrypt_signal(&m, sender, &local, &mut st1, &mut st2, &mut rand::rng()).await
+                }
+                Err(e) => Err(e),
+            },
+        })
     }
 
     /// Asks the sender to resend a message we failed to decrypt: at most once per envelope and
@@ -344,7 +359,7 @@ impl Inner {
         Ok(())
     }
 
-    fn handle_typing(&self, sender: &str, typing: bool, group_id: Option<String>, status: Option<String>) -> Result<()> {
+    pub(super) fn handle_typing(&self, sender: &str, typing: bool, group_id: Option<String>, status: Option<String>) -> Result<()> {
         if group_id.as_deref().is_some_and(|g| !self.is_attested_member(g, sender)) {
             return Ok(());
         }
@@ -428,12 +443,13 @@ impl Inner {
             // Attachments asked of our other devices (engine/attachment_backfill.rs).
             SyncMessage::AttachmentRequest { sender, id, attachment } => self.on_attachment_request(sender, id, attachment),
             SyncMessage::AttachmentReupload { sender, id, attachment, upload } => self.on_attachment_reupload(sender, id, attachment, upload),
+            SyncMessage::MarkedUnread { peer, group_id, unread, at } => self.apply_marked_unread_sync(peer.as_deref(), group_id.as_deref(), unread, at),
         }
     }
 
     /// Handles a data message from `sender` (another account, or ourselves via a group), in an
     /// envelope the server received at `received` (its clock; 0: unknown).
-    async fn handle_data(self: &Rc<Self>, sender: &str, device: u32, dm: DataMessage, outgoing: bool, received: i64) -> Result<()> {
+    pub(super) async fn handle_data(self: &Rc<Self>, sender: &str, device: u32, dm: DataMessage, outgoing: bool, received: i64) -> Result<()> {
         // Sender-chosen ids become file names (attachments) and row keys: UUIDs only.
         let targets_ok = dm.quote.as_deref().is_none_or(crate::util::is_id)
             && dm.delete.as_deref().is_none_or(crate::util::is_id)
@@ -474,6 +490,11 @@ impl Inner {
                     }
                 };
                 self.apply_data_received(&conv_id, sender, device, dm, outgoing, received)
+            }
+            // Already here, straight from their phone (engine/nearby.rs).
+            None if !outgoing && self.nearby_seen(sender, &dm)? => {
+                // The server's copy may have failed to decrypt first and come again now.
+                self.clear_undecryptable(sender, dm.sent_at)
             }
             None => self.handle_data_in_direct(sender, device, sender, dm, outgoing).await,
         }
@@ -725,6 +746,7 @@ impl Inner {
                     if dm.view_once {
                         // No preview of view-once media, and our own sent copy is not kept.
                         st.thumbnail = None;
+                        st.note = false;
                         if outgoing {
                             st.download_state = "done".into();
                         }
@@ -769,6 +791,12 @@ impl Inner {
         }
         if dm.view_once {
             self.mark_view_once(&id, dm.visible_for)?;
+        }
+        if dm.silent {
+            self.mark_silent(&id)?;
+        }
+        if !outgoing && self.came_nearby(&id) {
+            self.mark_nearby(&id)?;
         }
         if !outgoing {
             self.clear_undecryptable(sender, dm.sent_at)?;
@@ -842,7 +870,7 @@ impl Inner {
     }
 
     /// Records delivery/read receipts from `from` for our outgoing messages.
-    fn apply_receipts(&self, from: &str, kind: ReceiptKind, ids: &[String], ts: i64) -> Result<()> {
+    pub(super) fn apply_receipts(&self, from: &str, kind: ReceiptKind, ids: &[String], ts: i64) -> Result<()> {
         let me = self.me()?;
         let show_read = self.privacy()?.read_receipts;
         for id in ids {

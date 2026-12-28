@@ -72,6 +72,12 @@ one session one task runs at a time.
 - By default every action Claude Code would ask permission for is a question in the chat.
   "Always approve" applies to one tool (all its uses, e.g. every `Bash` command) in one session,
   and is forgotten with that session (`/new`, a new session).
+- A question shows everything it approves: the whole input of the tool, for edits the new text
+  before the old one, with invisible and direction-changing characters written out
+  (`\u{202e}`). An input that does not fit in the question (2,000 characters) comes first, whole,
+  in messages right above it (long lines are broken and marked with `↩`), and can only be
+  approved once: "Always approve" is not offered. Above 30,000 characters the action is refused
+  without asking; Claude is told to split it, and you get a note.
 - The only place the bridge itself writes inside your files is `<workdir>/.dialog-inbox/`. A
   sender's file name is never used as a path: it is reduced to `[A-Za-z0-9._-]`, without
   directories or leading dots, and an existing file is never overwritten. (Claude, of course,

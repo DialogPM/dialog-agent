@@ -24,6 +24,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
+use libsignal_protocol::IdentityKey;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -33,7 +34,7 @@ use super::Inner;
 use crate::api::{VaultPageDto, VaultRecordDto};
 use crate::content::{Content, SyncMessage};
 use crate::crypto::{self, b64, unb64};
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::model::*;
 
 /// Pages of 500 records one pull applies before yielding to the next sync.
@@ -218,6 +219,10 @@ enum Record {
         /// always writes them (a chat without any: the default), so removing them syncs.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         notify: Option<super::chat_alerts::ChatNotify>,
+        /// Marked as unread by hand, or no longer (engine/mark_unread.rs), with the time of the
+        /// change. Absent when it never changed and in records from older versions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unread_mark: Option<super::mark_unread::UnreadMark>,
     },
     Message(Box<VaultMessage>),
     /// Versions of the records (messages aside) as a device knew them when it linked another.
@@ -263,7 +268,7 @@ const MAX_LABELS: usize = 1024;
 const LATER_SECTIONS: &[(&str, &[&str])] = &[
     ("settings", &["media", "chat_folders", "notification_profiles"]),
     ("group", &["ended", "labels", "labels_rule"]),
-    ("conversation", &["notify"]),
+    ("conversation", &["notify", "unread_mark"]),
     ("message", &["private_quote"]),
 ];
 
@@ -275,9 +280,12 @@ fn lost_sections(received: &serde_json::Value, ours: &Record) -> bool {
         return false; // a deletion, or ours is one
     }
     let absent = |v: Option<&serde_json::Value>| v.is_none_or(|v| v.is_null());
-    // No exceptions while muted is what a record without them means already.
-    let nothing = |section: &str, v: &serde_json::Value| {
-        section == "notify" && serde_json::to_value(super::chat_alerts::ChatNotify::default()).is_ok_and(|d| d == *v)
+    // No exceptions while muted is what a record without them means already, and so is a chat
+    // that is not marked as unread.
+    let nothing = |section: &str, v: &serde_json::Value| match section {
+        "notify" => serde_json::to_value(super::chat_alerts::ChatNotify::default()).is_ok_and(|d| d == *v),
+        "unread_mark" => v["unread"] == false,
+        _ => false,
     };
     LATER_SECTIONS.iter().filter(|(k, _)| *k == kind).flat_map(|(_, s)| s.iter()).any(|s| {
         absent(received.get(*s)) && ours.get(*s).is_some_and(|v| !v.is_null() && !nothing(s, v))
@@ -522,7 +530,7 @@ impl Inner {
             let r = db
                 .conn
                 .query_row(
-                    &format!("SELECT muted_until, archived, pinned, disappearing_seconds, accepted, screenshot_notices, id FROM conversations WHERE {col} = ?1"),
+                    &format!("SELECT muted_until, archived, pinned, disappearing_seconds, accepted, screenshot_notices, id, marked_unread, marked_unread_at FROM conversations WHERE {col} = ?1"),
                     [key],
                     |r| {
                         Ok(Record::Conversation {
@@ -534,6 +542,7 @@ impl Inner {
                             accepted: r.get(4)?,
                             screenshot_notices: r.get(5)?,
                             notify: Some(self.chat_notify(&r.get::<_, String>(6)?)),
+                            unread_mark: Some(super::mark_unread::UnreadMark { unread: r.get(7)?, at: r.get(8)? }).filter(|m| m.at > 0),
                         })
                     },
                 )
@@ -1059,7 +1068,10 @@ impl Inner {
             }
             Record::Contact { account_id, number, local_name, phone, blocked, verified, is_contact, profile_key, updated_at, identity_key, via_alias, found_alias, found_alias_name, trust_origin } => {
                 if let Some(key) = identity_key.as_deref().and_then(|k| unb64(k).ok()) {
-                    self.pin_identity(&account_id, &key)?;
+                    // The rest of the record is still good.
+                    if let Err(e) = self.pin_identity(&account_id, &key) {
+                        log::error!("vault identity for {account_id}: {e}");
+                    }
                 }
                 let local_updated: Option<i64> = self
                     .db
@@ -1090,6 +1102,7 @@ impl Inner {
                 )?;
                 if let Ok(c) = self.contact_model(&account_id) {
                     self.emit("contact_updated", &c);
+                    self.nearby_check_contact(&account_id);
                 }
                 // The chat with them shows the saved name and whether they are a contact:
                 // the interface is told, as on the device where the contact was saved.
@@ -1099,12 +1112,18 @@ impl Inner {
             }
             Record::Group { group_id, group_key, attested, ended, labels, labels_rule } => {
                 // Our own devices' list wins over a TOFU one, never over a newer snapshot.
-                if let Some(a) = attested {
+                if let Some(mut a) = attested {
                     let take = match self.attested(&group_id) {
                         None => true,
-                        Some(cur) => cur.tofu || a.revision >= cur.revision,
+                        Some(cur) => {
+                            // A device of ours that does not keep removals leaves them out.
+                            a.keep_removals(&cur.removed, &self.me()?);
+                            cur.tofu || a.revision >= cur.revision
+                        }
                     };
                     if take {
+                        // Written before that device heard of a join by link that we know of.
+                        self.keep_link_joins(&group_id, &mut a, &self.me()?, &group_key)?;
                         self.set_attested(&group_id, &a)?;
                     }
                 }
@@ -1140,7 +1159,7 @@ impl Inner {
                     }
                 }
             }
-            Record::Conversation { target, muted_until, archived, pinned, disappearing_seconds, accepted, screenshot_notices, notify } => {
+            Record::Conversation { target, muted_until, archived, pinned, disappearing_seconds, accepted, screenshot_notices, notify, unread_mark } => {
                 let conv = self.conv_for_target(&target).await?;
                 // Acceptance only ever goes one way (a stale record must not turn a chat back
                 // into a request).
@@ -1152,6 +1171,9 @@ impl Inner {
                 // A record from a version before the exceptions says nothing about them.
                 if let Some(n) = notify {
                     self.set_chat_notify(&conv, n)?;
+                }
+                if let Some(m) = unread_mark {
+                    self.merge_unread_mark(&conv, m)?;
                 }
                 self.emit_conversation(&conv);
             }
@@ -1484,6 +1506,10 @@ impl Inner {
     /// Pins an identity learned by another of our devices (or checked against the key
     /// transparency log for the safety number); never replaces a pinned one.
     pub(super) fn pin_identity(&self, account_id: &str, key: &[u8]) -> Result<()> {
+        // No honest account has a key that agrees with every other key on the same value.
+        if IdentityKey::decode(key).is_ok_and(|k| !crate::nearby_wire::usable_key(k.public_key())) {
+            return Err(CoreError::invalid("not a usable identity key"));
+        }
         let db = self.db.borrow();
         let existing: Option<Vec<u8>> = db
             .conn
@@ -1942,6 +1968,7 @@ mod tests {
             accepted: true,
             screenshot_notices: true,
             notify: None,
+            unread_mark: None,
         };
         assert_eq!(lid_of(&peer), "conv:peer:p");
         assert_eq!(lid_of(&Record::Deleted { lid: "msg:x".into() }), "msg:x");

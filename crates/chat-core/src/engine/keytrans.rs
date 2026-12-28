@@ -39,10 +39,14 @@ const ALERTS: &str = "kt_alerts";
 const SELF_STATUS: &str = "kt_self";
 const GOSSIP_SEEN: &str = "kt_gossip_seen";
 const GOSSIP_UNPROVEN: &str = "kt_gossip_unproven";
+/// A contact follows a log this device was never told of (`Withheld`).
+const WITHHELD: &str = "kt_log_withheld";
 
 const TICK: Duration = Duration::from_secs(60);
 /// Head refresh + self-check interval.
 const REFRESH_MS: i64 = 30 * 60 * 1000;
+/// The server is asked again for a log key a contact has and we do not at most this often.
+const WITHHELD_RECHECK_MS: i64 = 24 * 3600 * 1000;
 const PAGE: u64 = 1000;
 /// Pages of the log downloaded per monitoring run (the rest at the next run).
 const MAX_PAGES: usize = 50;
@@ -89,6 +93,10 @@ pub struct KtOverview {
     /// Log entries checked by the self-monitor.
     pub monitored: u64,
     pub alerts: Vec<KtAlert>,
+    /// The server gives this device no log, yet a contact's messages come with a head of one:
+    /// contacts' keys go unchecked here while the server could check them. Also raised as a
+    /// "split_view" alert; this stays after the alert is dismissed, until a log key is pinned.
+    pub log_withheld: bool,
 }
 
 /// Key transparency state of one contact's identity key (safety number screen).
@@ -124,6 +132,12 @@ struct Monitor {
 struct SelfStatus {
     status: String,
     checked_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Withheld {
+    from: String,
+    at: i64,
 }
 
 #[derive(Deserialize)]
@@ -408,6 +422,14 @@ impl Inner {
         }
     }
 
+    /// Whether `identity_key` (the pinned one of `account_id`) was found in the log, asking
+    /// nobody: for a contact met without a server (engine/nearby.rs). Without a log every pinned
+    /// key counts, as in [`Self::kt_require_pinned`].
+    pub(super) fn kt_vouched(&self, account_id: &str, identity_key: &[u8]) -> bool {
+        self.kt_key().is_none()
+            || self.kt_record(account_id).is_some_and(|r| r.status == VERIFIED && r.identity_key.as_deref() == Some(&b64(identity_key)))
+    }
+
     /// Whether two heads signed by the server are views of one append-only log: the same head,
     /// or the server proves that the larger extends the smaller. `false` also when the server
     /// cannot be asked.
@@ -549,7 +571,7 @@ impl Inner {
             done += 1;
             if let Err(e) = self.kt_verify_contact(&account, &key).await {
                 log::warn!("key transparency check of {account}: {e}");
-                if e.code == ErrorCode::Network {
+                if e.is_network() {
                     break;
                 }
             }
@@ -568,7 +590,14 @@ impl Inner {
 
     /// Compares a head a contact sent us with ours (public for the integration tests).
     pub async fn kt_gossip(&self, from: &str, theirs: TreeHead) -> Result<()> {
-        let Some(key) = self.kt_key() else { return Ok(()) };
+        let key = match self.kt_key() {
+            Some(k) => k,
+            // No log here, but one for them: ask the server again, and say so if it still has none.
+            None => match self.kt_find_log(from, &theirs).await? {
+                Some(k) => k,
+                None => return Ok(()),
+            },
+        };
         if !theirs.verify(&key) {
             // Someone we do not know can send anything; from a contact, a head the key we
             // pinned did not sign means the server gave one of us another log key, and with
@@ -642,12 +671,44 @@ impl Inner {
         Ok(())
     }
 
+    /// The log key the server announces now, for a device that has none while a contact's
+    /// message carries a tree head. A server that has begun to keep a log since we connected
+    /// answers with its key; one that still announces none keeps the log from this device.
+    async fn kt_find_log(&self, from: &str, theirs: &TreeHead) -> Result<Option<[u8; 32]>> {
+        // Someone we do not know can attach anything to a message.
+        if !self.trusts_account(from) {
+            return Ok(None);
+        }
+        let last: Option<Withheld> = self.db.borrow().kv_get_json(WITHHELD)?;
+        if last.is_some_and(|w| (0..WITHHELD_RECHECK_MS).contains(&(now_ms() - w.at))) {
+            return Ok(None);
+        }
+        if self.kt_setup().await? {
+            return Ok(self.kt_key());
+        }
+        self.kt_note_withheld(from, theirs)?;
+        Ok(None)
+    }
+
+    /// The same kind of alert as two different logs: one of the two was shown nothing at all.
+    fn kt_note_withheld(&self, from: &str, theirs: &TreeHead) -> Result<()> {
+        self.db.borrow().kv_set_json(WITHHELD, &Withheld { from: from.to_string(), at: now_ms() })?;
+        let detail = "a contact follows a key transparency log that the server does not announce to this device";
+        self.kt_alert("split_view", Some(from), detail, Some(json!({ "ours": null, "theirs": theirs, "gossiped_by": from, "log_withheld": true })));
+        Ok(())
+    }
+
     /// Background task: pins the key, then keeps the head, self-check and contacts verified.
     pub(super) async fn kt_loop(self: Rc<Self>) {
         loop {
             match self.kt_setup().await {
                 Ok(true) => break,
-                Ok(false) => return, // the server has no key transparency log
+                Ok(false) => {
+                    // The server announces no log now; it may start to (or a contact shows that
+                    // it has one, `kt_find_log`).
+                    crate::platform::rt::sleep(Duration::from_millis(REFRESH_MS as u64)).await;
+                    continue;
+                }
                 Err(e) if e.code == ErrorCode::Forbidden => return,
                 Err(e) => log::debug!("key transparency setup: {e}"),
             }
@@ -678,6 +739,7 @@ impl Inner {
             own_status: if enabled { own.map(|o| o.status).unwrap_or_else(|| PENDING.into()) } else { UNAVAILABLE.into() },
             monitored,
             alerts: self.kt_alerts(),
+            log_withheld: !enabled && self.db.borrow().kv_get(WITHHELD)?.is_some(),
         })
     }
 
@@ -761,6 +823,46 @@ mod tests {
             note_unproven(&mut list, &format!("c{k}"), t + k);
         }
         assert_eq!(list.len(), MAX_SEEN);
+    }
+
+    /// A log the server keeps from this device: said once a contact shows there is one.
+    #[tokio::test]
+    async fn a_log_withheld_from_this_device_is_reported() {
+        const CONTACT: &str = "11111111-2222-4333-8444-555555555555";
+        const STRANGER: &str = "22222222-2222-4333-8444-555555555555";
+        let dir = tempfile::tempdir().unwrap();
+        let c = Core::start(CoreConfig {
+            data_dir: dir.path().to_path_buf(),
+            db_key: [6u8; 32],
+            default_server_url: String::new(),
+            platform: "test".into(),
+            events: Arc::new(NoEvents),
+        })
+        .unwrap();
+        c.run(|i| async move {
+            i.db.borrow().conn.execute("INSERT INTO contacts (account_id, number, is_contact, updated_at) VALUES (?1, '1234567812345678', 1, 0)", [CONTACT])?;
+            let head = TreeHead { tree_size: 9, root_hash: b64([1u8; 32]), timestamp: 1, signature: b64([2u8; 64]) };
+            // A stranger's head means nothing; for a contact's the server is asked first, and
+            // no answer (no session here) is no proof of anything.
+            assert!(i.kt_gossip(STRANGER, head.clone()).await.is_ok());
+            assert!(i.kt_gossip(CONTACT, head.clone()).await.is_err());
+            assert!(i.kt_alerts().is_empty() && !i.kt_overview()?.log_withheld);
+            // The server answered that it has none.
+            i.kt_note_withheld(CONTACT, &head)?;
+            let o = i.kt_overview()?;
+            assert!(o.log_withheld && !o.enabled);
+            assert_eq!((o.alerts[0].kind.as_str(), o.alerts[0].account_id.as_deref()), ("split_view", Some(CONTACT)));
+            assert_eq!(o.alerts[0].evidence.as_ref().unwrap()["theirs"]["tree_size"], 9);
+            // Not asked again for each message; dismissing the alert does not hide the state.
+            assert!(i.kt_gossip(CONTACT, head.clone()).await.is_ok());
+            i.kt_dismiss_alerts()?;
+            assert!(i.kt_overview()?.log_withheld);
+            i.db.borrow().kv_set_json(KEY, &b64([7u8; 32]))?;
+            assert!(!i.kt_overview()?.log_withheld);
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     /// A contact's head signed by another log key raises the split view alert; the same from

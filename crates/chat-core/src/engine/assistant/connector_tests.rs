@@ -553,6 +553,18 @@ async fn approvals_are_stored_and_checked() {
     let st = dispatch(&c, "assistant_conversation_state", json!({"conversation_id": "c"})).await.unwrap();
     assert_eq!((st["mode"].as_str(), st["reason_code"].as_str()), (Some("escalated"), Some("approval")));
     assert_eq!(st["approval"], json!({"id": "ap-1", "connector_name": "Shop", "tool": "book", "arguments": "{\n  \"day\": \"mon\"\n}"}));
+    // A long call stored shortened by an older version is shown in full.
+    c.run(|i| async move {
+        let mut st = i.assistant_conv_state("c");
+        let p = st.pending.as_mut().unwrap();
+        p.arguments = "{\n  \"text\": \"aaa…".into();
+        p.paused.calls = vec![super::llm::Call { id: "t".into(), name: "book".into(), input: json!({"text": format!("{}END", "a".repeat(9_000))}), bad_args: false }];
+        i.assistant_put_state("c", &st, false)
+    })
+    .await
+    .unwrap();
+    let st = dispatch(&c, "assistant_conversation_state", json!({"conversation_id": "c"})).await.unwrap();
+    assert!(st["approval"]["arguments"].as_str().unwrap().ends_with("aEND\"\n}"));
     let err = dispatch(&c, "assistant_approve", json!({"conversation_id": "c", "approval_id": "other", "approve": true})).await.unwrap_err();
     assert_eq!(err.code.as_str(), "invalid_input");
     let st = dispatch(&c, "assistant_approve", json!({"conversation_id": "c", "approval_id": "ap-1", "approve": false})).await.unwrap();

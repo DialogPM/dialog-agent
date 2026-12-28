@@ -271,7 +271,7 @@ pub fn is_single_emoji(s: &str) -> bool {
 pub const MAX_INCOMING_SIDE: u32 = 12_000;
 /// Most pixels of an incoming image (≈200 MB once decoded to RGBA).
 pub const MAX_INCOMING_PIXELS: u64 = 50_000_000;
-/// Largest side of an incoming thumbnail (ours are 48 px).
+/// Largest side of an incoming thumbnail (ours are 48 px, `VIDEO_THUMB_DIM` for videos).
 pub const MAX_THUMBNAIL_SIDE: u32 = 512;
 
 /// The image type of `b` by its magic bytes, among the formats the apps render inline
@@ -480,6 +480,13 @@ pub const MAX_IMAGE_DIM_HIGH: u32 = 4096;
 const JPEG_QUALITY: u8 = 85;
 const JPEG_QUALITY_HIGH: u8 = 94;
 const THUMB_DIM: u32 = 48;
+/// Largest side of a video's thumbnail: shown sharp, as the poster of the clip.
+pub const VIDEO_THUMB_DIM: u32 = 320;
+/// Longest data: URL of a video thumbnail. It travels inside the message, which the server
+/// limits to 256 KiB. Most frames are well below it.
+pub const VIDEO_THUMB_MAX: usize = 32 * 1024;
+/// Longest frame accepted from the UI to make a thumbnail of (a data: URL).
+const VIDEO_FRAME_MAX: usize = 16 * 1024 * 1024;
 /// PNG / GIF files up to this size keep their format (screenshots, transparency, animation).
 const KEEP_LOSSLESS_MAX: usize = 8 * 1024 * 1024;
 
@@ -497,6 +504,29 @@ fn thumbnail_data_url(img: &DynamicImage) -> Option<String> {
     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 60);
     enc.encode_image(&thumb).ok()?;
     Some(format!("data:image/jpeg;base64,{}", crate::crypto::b64(&out)))
+}
+
+/// The thumbnail of a video, from a frame the UI extracted (a `data:image/...;base64,` URL).
+/// The frame is not trusted: it is checked like an incoming image, decoded, downscaled to
+/// `VIDEO_THUMB_DIM` and encoded again as a JPEG. A frame that does not compress well is made
+/// smaller. None when there is no usable picture in it.
+pub fn video_thumbnail(frame: &str) -> Option<String> {
+    if frame.len() > VIDEO_FRAME_MAX {
+        return None;
+    }
+    let (mime, data) = frame.strip_prefix("data:")?.split_once(";base64,")?;
+    if !is_allowed_image_mime(mime) {
+        return None;
+    }
+    let bytes = crate::crypto::unb64(data).ok()?;
+    inspect_image(&bytes, MAX_INCOMING_SIDE, MAX_INCOMING_PIXELS)?;
+    let (_, img) = decode_oriented(&bytes)?;
+    [(VIDEO_THUMB_DIM, 65), (240, 60), (160, 50)].into_iter().find_map(|(side, quality)| {
+        // Only ever smaller (`thumbnail` would enlarge a small frame).
+        let small = if img.width().max(img.height()) > side { img.thumbnail(side, side) } else { img.clone() };
+        let url = format!("data:image/jpeg;base64,{}", crate::crypto::b64(encode_jpeg_q(&small, quality)?));
+        (url.len() <= VIDEO_THUMB_MAX && is_safe_thumbnail(&url)).then_some(url)
+    })
 }
 
 /// Decodes an image with sane limits and applies its EXIF orientation (which is about to be
@@ -540,7 +570,8 @@ fn encode_png(img: &DynamicImage) -> Option<Vec<u8>> {
 /// - PNG keeps its pixels bit for bit, without its text / EXIF chunks (up to 8 MB);
 /// - GIF keeps its frames and animation, without comments and application extensions.
 ///
-/// None when the bytes are not a decodable image (they are then sent as a plain file).
+/// None when the bytes are not a decodable image (HEIC and AVIF: crate::media_scrub; anything
+/// else is not sent as a photo, engine/attachments.rs).
 pub fn process_outgoing_image(bytes: &[u8]) -> Option<ProcessedImage> {
     process_outgoing_image_q(bytes, false)
 }
@@ -760,6 +791,59 @@ mod tests {
         assert!(!is_safe_thumbnail("data:image/svg+xml;base64,PHN2Zy8+"));
         assert!(!is_safe_thumbnail("data:image/png;base64,AAAA"));
         assert!(!is_safe_thumbnail("javascript:alert(1)"));
+    }
+
+    fn data_url(mime: &str, bytes: &[u8]) -> String {
+        format!("data:{mime};base64,{}", crate::crypto::b64(bytes))
+    }
+
+    fn decoded(url: &str) -> DynamicImage {
+        let bytes = crate::crypto::unb64(url.strip_prefix("data:image/jpeg;base64,").expect("a JPEG")).unwrap();
+        assert_eq!(sniff_image_mime(&bytes), Some("image/jpeg"));
+        image::load_from_memory(&bytes).unwrap()
+    }
+
+    #[test]
+    fn video_thumbnails_are_made_again_and_bounded() {
+        // A large frame is downscaled, keeping its proportions.
+        let frame = DynamicImage::ImageRgb8(image::RgbImage::from_fn(1920, 1080, |x, y| image::Rgb([(x / 8) as u8, (y / 5) as u8, 90])));
+        let sent = data_url("image/png", &encode_png(&frame).unwrap());
+        let t = video_thumbnail(&sent).unwrap();
+        assert!(is_safe_thumbnail(&t) && t.len() <= VIDEO_THUMB_MAX);
+        assert_eq!(decoded(&t).dimensions(), (320, 180));
+        // A small one keeps its size, and is still not the bytes that were given.
+        let small = data_url("image/jpeg", &encode_jpeg(&DynamicImage::ImageRgb8(image::RgbImage::new(90, 160))).unwrap());
+        let t = video_thumbnail(&small).unwrap();
+        assert_ne!(t, small);
+        assert_eq!(decoded(&t).dimensions(), (90, 160));
+        // Noise, the worst case for JPEG: still under the limit.
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+        let noise = DynamicImage::ImageRgb8(image::RgbImage::from_fn(320, 320, |_, _| image::Rgb(rng.random())));
+        let t = video_thumbnail(&data_url("image/png", &encode_png(&noise).unwrap())).unwrap();
+        assert!(t.len() <= VIDEO_THUMB_MAX, "{}", t.len());
+        // Metadata of the frame does not travel.
+        let mut marked = encode_jpeg(&frame).unwrap();
+        marked.splice(2..2, [&[0xFF, 0xFE, 0x00, 0x0E][..], b"SECRETMARKER"].concat());
+        let t = video_thumbnail(&data_url("image/jpeg", &marked)).unwrap();
+        assert!(!crate::crypto::unb64(t.split_once("base64,").unwrap().1).unwrap().windows(12).any(|w| w == b"SECRETMARKER"));
+    }
+
+    #[test]
+    fn unusable_video_frames_give_no_thumbnail() {
+        let wide = DynamicImage::ImageRgb8(image::RgbImage::new(MAX_INCOMING_SIDE + 1, 1));
+        for bad in [
+            String::new(),
+            "data:,".into(),
+            "javascript:alert(1)".into(),
+            "https://example.com/x.jpg".into(),
+            "data:image/jpeg;base64,%%%".into(),
+            data_url("image/jpeg", b"not an image"),
+            data_url("image/svg+xml", b"<svg/>"),
+            data_url("image/png", &encode_png(&wide).unwrap()),
+            format!("data:image/jpeg;base64,{}", "A".repeat(VIDEO_FRAME_MAX)),
+        ] {
+            assert_eq!(video_thumbnail(&bad), None, "{}", &bad[..bad.len().min(40)]);
+        }
     }
 
     #[test]

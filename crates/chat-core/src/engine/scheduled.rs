@@ -46,6 +46,9 @@ struct Payload {
     /// "I want to talk to a human" (engine/assistant), as asked when it was scheduled.
     #[serde(default)]
     wants_human: bool,
+    /// Send without sound.
+    #[serde(default)]
+    silent: bool,
 }
 
 struct Row {
@@ -111,6 +114,7 @@ impl Inner {
             has_location: r.payload.location.is_some(),
             contacts: r.payload.contact_ids.len() as i64,
             view_once: r.payload.view_once,
+            silent: r.payload.silent,
             error: r.error.clone(),
             created_at: r.created_at,
         }
@@ -152,6 +156,7 @@ impl Inner {
                 }
             }
         }
+        super::attachments::limit_thumbnails(&mut attachments, req.view_once);
         let payload = Payload {
             text,
             mentions,
@@ -162,6 +167,7 @@ impl Inner {
             visible_for: (visible_for != 0).then_some(visible_for),
             session_id: req.session_id,
             wants_human: req.wants_human,
+            silent: req.silent,
         };
         self.db.borrow().conn.execute(
             "INSERT INTO scheduled_messages (id, conversation_id, send_at, payload_json, attachments_json, created_at)
@@ -300,6 +306,7 @@ impl Inner {
             view_once: p.view_once,
             visible_for: p.visible_for,
             wants_human: p.wants_human,
+            silent: p.silent,
             // Sessions change meanwhile: a session that is no longer there goes to the current.
             session_id: p
                 .session_id
@@ -509,6 +516,59 @@ mod tests {
         // Rows from before the field.
         let old: Payload = serde_json::from_str(r#"{"text":"x"}"#).unwrap();
         assert!(!old.wants_human);
+    }
+
+    #[tokio::test]
+    async fn sent_without_sound() {
+        use crate::engine::backup::test_support::{add_chat, core, sign_in, uuid};
+        const PEER: &str = "11111111-1111-4111-8111-111111111111";
+        let dir = tempfile::tempdir().unwrap();
+        let (core, events) = core(dir.path());
+        core.run(move |i| async move {
+            sign_in(&i)?;
+            add_chat(&i, PEER, "d")?;
+            let req = |silent: bool| -> SendMessageRequest {
+                let mut v = serde_json::json!({ "conversation_id": "d", "text": "hi" });
+                if silent {
+                    v["silent"] = true.into();
+                }
+                serde_json::from_value(v).unwrap()
+            };
+            // Now: kept on the message and carried inside its encrypted content.
+            let m = i.send_message(req(true)).await?;
+            assert!(m.silent);
+            assert!(i.build_data_message(&m.id).await?.unwrap().1.silent);
+            let plain = i.send_message(req(false)).await?;
+            assert!(!plain.silent && !i.build_data_message(&plain.id).await?.unwrap().1.silent);
+            // Later: the scheduled message keeps the choice until it goes.
+            let s = i.schedule_message(req(true), now_ms() + 3_600_000).await?;
+            assert!(s.silent && i.list_scheduled_messages("d")?[0].silent);
+            assert!(i.send_scheduled_now(&s.id).await?.silent);
+            // Forwarded, a poll.
+            i.forward_messages_as(&[plain.id.clone()], &["d".into()], true)?;
+            let forwarded = i.get_messages("d", None, None)?;
+            assert_eq!(forwarded.iter().filter(|m| m.forwarded && m.silent).count(), 1);
+            let poll: PollSendRequest = serde_json::from_value(serde_json::json!({ "conversation_id": "d", "question": "q", "options": ["a", "b"], "silent": true })).unwrap();
+            assert!(i.poll_send(poll).await?.silent);
+
+            // Received: the app is told with the message itself.
+            let dm = |n: u32, silent: bool| crate::content::DataMessage { id: uuid(n), body: Some("yo".into()), silent, sent_at: now_ms(), ..Default::default() };
+            i.apply_data("d", PEER, 1, dm(1, true), false)?;
+            i.apply_data("d", PEER, 1, dm(2, false), false)?;
+            assert!(i.get_message(&uuid(1))?.silent && !i.get_message(&uuid(2))?.silent);
+            assert_eq!(i.get_conversation("d")?.unread_count, 2, "unread like any other");
+            let shown = events.named("message");
+            let of = |n: u32| shown.iter().find(|e| e["message"]["id"] == uuid(n).as_str()).unwrap_or_else(|| panic!("{shown:?}")).clone();
+            assert_eq!((of(1)["message"]["silent"].clone(), of(2)["message"]["silent"].clone()), (true.into(), false.into()));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        // Rows and messages from before it.
+        assert!(!serde_json::from_str::<Payload>(r#"{"text":"x"}"#).unwrap().silent);
+        let plain = serde_json::to_string(&crate::content::DataMessage { id: "m".into(), sent_at: 1, ..Default::default() }).unwrap();
+        assert!(!plain.contains("silent"), "{plain}");
+        core.shutdown().await;
     }
 
     #[test]

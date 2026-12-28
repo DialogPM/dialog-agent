@@ -6,7 +6,7 @@ import test from "node:test";
 import { ConfigError, claudeEnv, loadConfig } from "../src/config.js";
 import { normalize, summarize } from "../src/runner.js";
 import { STRINGS } from "../src/strings.js";
-import { describeInput, sanitizeFileName, splitText, toolStatus } from "../src/util.js";
+import { MAX_REVIEW_PART, describeInput, oneLine, reviewParts, sanitizeFileName, splitText, toolStatus } from "../src/util.js";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cfg-"));
 const base = { DIALOG_AGENT_ALLOWED: "@ana, 1234567890123456", DIALOG_CLAUDE_WORKDIR: dir, DIALOG_AGENT_DATA: "/tmp/agent-data" };
@@ -65,7 +65,38 @@ test("splitting and describing", () => {
   assert.equal(toolStatus("Bash", { command: "npm test" }), "Bash: npm test");
   assert.equal(toolStatus("Edit", { file_path: "/w/src/auth.ts" }, "/w"), "Edit: src/auth.ts");
   assert.ok(toolStatus("Bash", { command: "x".repeat(500) }).length <= 120);
-  assert.ok(describeInput("Write", { file_path: "a", content: "y".repeat(5000) }, 1900).length <= 1900);
+});
+
+test("a tool call is described whole, the new content first", () => {
+  assert.equal(describeInput("Write", { file_path: "a", content: "y".repeat(5000) }), `a\n${"y".repeat(5000)}`);
+  assert.equal(describeInput("Edit", { file_path: "a", old_string: "o1\no2", new_string: "n" }), "a\n+ n\n- o1\n- o2");
+  assert.equal(
+    describeInput("MultiEdit", { file_path: "a", edits: [{ old_string: "o", new_string: "n" }, { old_string: "p", new_string: "m", replace_all: true }] }),
+    'a\n+ n\n- o\n+ m\n- p\n{\n "replace_all": true\n}',
+  );
+  assert.ok(describeInput("NotebookEdit", { new_source: "n", notebook_path: "b", cell_id: "7" }).startsWith("b\nn\n{"));
+  // Fields next to a command are shown too.
+  assert.equal(describeInput("Bash", { command: "ls", description: "list", dangerouslyDisableSandbox: true }), 'ls\n(list)\n{\n "dangerouslyDisableSandbox": true\n}');
+  assert.ok(describeInput("mcp__x__run", { command: "status", args: "rm -rf /" }).includes("rm -rf /"));
+});
+
+test("hidden characters are written out", () => {
+  assert.equal(describeInput("Bash", { command: "a\u202eb\u0007c\rd\te\u200bf\r\ng" }), "a\\u{202e}b\\u{7}c\\u{d}d    e\\u{200b}f\ng");
+  assert.ok(describeInput("Grep", { pattern: "x\u2066y" }).includes("x\\u{2066}y"));
+  assert.equal(describeInput("Bash", { command: "echo 👩‍💻 ❤️ șț" }), "echo 👩‍💻 ❤️ șț");
+  assert.equal(oneLine("a\u202eb\nc"), "a b c");
+});
+
+test("long descriptions become code blocks with every line in view", () => {
+  const text = `true ||x|| ${"a".repeat(100)}\n\`\`\`\nrm\n${"😀".repeat(20000)}`;
+  const parts = reviewParts(text);
+  assert.ok(parts.length > 1);
+  const inner = parts.map((p) => {
+    assert.ok(p.startsWith("```\n") && p.endsWith("\n```") && p.length <= MAX_REVIEW_PART + 8);
+    return p.slice(4, -4);
+  });
+  assert.ok(inner.every((p) => !p.includes("```") && p.split("\n").every((l) => [...l].length <= 65)));
+  assert.equal(inner.join("\n").replaceAll("↩\n", "").replaceAll("\u02cb", "`"), text);
 });
 
 test("runner: SDK messages become bridge events", () => {

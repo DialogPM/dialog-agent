@@ -38,6 +38,7 @@ use serde_json::Value;
 
 use crate::engine::{backup, local_lock};
 use crate::guard::{Guard, Outcome, WipeScope};
+use crate::proxy::{ProxyReq, ProxySettings, ProxyTestReq};
 use crate::secrets::Secrets;
 use crate::{Core, CoreConfig, CoreError, ErrorCode, EventSink};
 
@@ -61,6 +62,8 @@ const REFRESH_AFTER: &[&str] = &[
     "register",
     "login",
     "recover",
+    "passkey_recover",
+    "passkey_add_device",
     "login_wait_approval",
     "link_wait",
     "protect_local_data",
@@ -195,6 +198,7 @@ impl Registry {
         let data = serde_json::to_vec_pretty(&Registry { version: 1, profiles: self.profiles.clone(), guard: self.guard.clone() })?;
         {
             let mut f = crate::platform::fs::File::create(&tmp)?;
+            crate::platform::restrict_to_owner(&tmp);
             f.write_all(&data)?;
             f.sync_all()?;
         }
@@ -464,6 +468,8 @@ impl Profiles {
     /// "remember the password on this device" keeps a profile's key (engine/local_lock.rs).
     pub fn start_with_secrets(base: PathBuf, default_server_url: String, platform: String, sink: Arc<dyn EventSink>, secrets: Secrets) -> crate::Result<Self> {
         crate::platform::fs::create_dir_all(&base)?;
+        // Before any core can connect.
+        crate::proxy::start(&base);
         let mut reg = Registry::load(&base);
         let guard_filled = reg.guard.ensure();
         if reg.reconcile(&base) | guard_filled {
@@ -627,6 +633,15 @@ impl Profiles {
                 let r: SetAttemptsReq = parse(req)?;
                 serde_json::to_value(self.set_attempts(&r.password, r.max_attempts, r.wipe).await?).map_err(|e| err("internal", &e.to_string()))
             }
+            "proxy_get" => serde_json::to_value(self.proxy_settings()).map_err(|e| err("internal", &e.to_string())),
+            "proxy_set" => {
+                let r: ProxyReq = parse(req)?;
+                serde_json::to_value(self.set_proxy(r)?).map_err(|e| err("internal", &e.to_string()))
+            }
+            "proxy_test" => {
+                let r: ProxyTestReq = parse(req)?;
+                self.test_proxy(r).await.and_then(|_| done())
+            }
             // Stateless: runs off the core thread (it takes ~1 s per minute of audio).
             "voice_mask" => {
                 let r: VoiceMaskReq = parse(req)?;
@@ -635,6 +650,29 @@ impl Profiles {
             }
             _ => self.dispatch(name, req).await,
         }
+    }
+
+    /// The proxy of this device (crate::proxy): the same for every profile, and for the start
+    /// screen.
+    pub fn proxy_settings(&self) -> ProxySettings {
+        crate::proxy::settings(&self.base)
+    }
+
+    /// Saves the proxy setting; every connection is made again the new way.
+    pub fn set_proxy(&self, req: ProxyReq) -> Result<ProxySettings, String> {
+        crate::proxy::set(&self.base, req).map_err(|e| e.to_string())
+    }
+
+    /// Whether the server answers through the proxy in `req`, which need not be saved.
+    pub async fn test_proxy(&self, req: ProxyTestReq) -> Result<(), String> {
+        let server = match req.server_url.filter(|u| !u.trim().is_empty()) {
+            Some(u) => u,
+            None => {
+                let account = self.core().run(|i| async move { Ok(i.app_state().account.map(|a| a.server_url)) }).await.ok().flatten();
+                account.unwrap_or_else(|| self.default_server_url.clone())
+            }
+        };
+        crate::proxy::test(&self.base, req.proxy, &server).await.map_err(|e| e.to_string())
     }
 
     /// Creates or updates the registry entry of `active` once its account is set up and its

@@ -936,3 +936,50 @@ async fn groups_are_listed_with_their_creator_members_and_public_name() {
     let (_, d) = admin_get_owned(format!("/v1/admin/groups/{plain}")).await;
     assert!(d["creator_number"].is_null() && d["creator_username"].is_null(), "{d}");
 }
+
+/// An abuse report in the admin API: the list has its reason, comment and message count, and
+/// the report itself has the messages the reporter chose to send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn report_details() {
+    if skip() {
+        return;
+    }
+    let reporter = Client::new("desktop");
+    let r = reporter.register().await;
+    let reported = Client::new("android");
+    let a = reported.register().await;
+    let target = a.clone();
+    reporter
+        .core
+        .run(move |i| async move { i.report_spam(&target, false, Some("harassment"), Some("  keeps writing  "), true).await })
+        .await
+        .unwrap();
+
+    let find = |v: &Value| v["items"].as_array().unwrap().iter().find(|x| x["reporter_account_id"] == r.as_str()).cloned();
+    let (status, v) = admin_get("/v1/admin/reports?status=open&limit=500").await;
+    assert_eq!(status, 200, "{v}");
+    let item = find(&v).expect("the report is listed");
+    assert_eq!(item["reported_account_id"], a.as_str());
+    assert_eq!(item["reason"], "harassment");
+    assert_eq!(item["comment"], "keeps writing");
+    // The two never wrote to each other: nothing to send.
+    assert_eq!(item["message_count"], 0);
+    let id = item["id"].as_i64().unwrap();
+
+    // Messages as the server stores them after checking a report that had some.
+    sql(&format!(
+        "UPDATE spam_reports SET messages = '[{{\"from_reporter\":false,\"sent_at\":1790000000000,\"kind\":\"text\",\"text\":\"hi\"}},{{\"from_reporter\":true,\"sent_at\":1790000001000,\"kind\":\"image\",\"text\":\"\"}}]' WHERE id = {id}"
+    ));
+    let (_, v) = admin_get("/v1/admin/reports?status=open&limit=500").await;
+    assert_eq!(find(&v).unwrap()["message_count"], 2);
+    let (status, detail) = admin_get(&format!("/v1/admin/reports/{id}")).await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["comment"], "keeps writing");
+    assert_eq!(detail["details_expired"], false);
+    let messages = detail["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0], serde_json::json!({"from_reporter": false, "sent_at": 1_790_000_000_000i64, "kind": "text", "text": "hi"}));
+    assert_eq!(messages[1]["kind"], "image");
+
+    assert_eq!(admin_get("/v1/admin/reports/999999999").await.0, 404);
+}

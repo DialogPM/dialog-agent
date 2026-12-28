@@ -243,6 +243,10 @@ pub struct DataMessage {
     /// (engine/marks.rs; a modification, no body: older apps drop it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<PinAction>,
+    /// Sent without sound: the recipient's device notifies, but makes no sound and does not
+    /// vibrate. Older apps ignore it. The server gets one bit of it (`SendReq::quiet`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub silent: bool,
     /// Sender's latest verified key transparency tree head (gossip, engine/keytrans.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kt: Option<crate::keytrans::TreeHead>,
@@ -479,6 +483,10 @@ pub struct AttachmentPointer {
     /// Tiny preview as a data: URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail: Option<String>,
+    /// A video message: a short clip recorded in the chat, shown round. Only on kind "video"
+    /// and never on view-once media; apps from before it show an ordinary video.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub note: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -538,6 +546,18 @@ pub enum SyncMessage {
     AttachmentRequest { sender: String, id: String, attachment: String },
     /// The answer: the attachment uploaded again, encrypted with a new key.
     AttachmentReupload { sender: String, id: String, attachment: String, upload: ReuploadedAttachment },
+    /// We marked a chat as unread, or opened it again, on another device (direct: `peer`,
+    /// group: `group_id`; engine/mark_unread.rs). Private: only ever to our own devices. Apps
+    /// from before it drop the payload as undecodable, like `Sessions`.
+    MarkedUnread {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group_id: Option<String>,
+        unread: bool,
+        /// When it changed (ms): the latest change wins.
+        at: i64,
+    },
 }
 
 /// Where an attachment was uploaded again and its new key (the rest of its description is
@@ -570,6 +590,13 @@ pub struct GroupControl {
     /// never sees), so the server cannot add members by pretending they used the link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub join_proof: Option<String>,
+    /// With `members`: the accounts admins removed, which the invite link does not let back in
+    /// (see engine/attest.rs). Absent from clients that do not keep them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<Vec<String>>,
+    /// Accounts whose ban the sending admin just lifted: the link lets them in again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readmitted: Vec<String>,
 }
 
 /// One member in a membership snapshot.

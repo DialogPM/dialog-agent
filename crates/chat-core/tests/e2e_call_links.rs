@@ -67,6 +67,13 @@ impl Client {
         self.core.run(move |i| async move { i.join_group_by_link(&l).await }).await
     }
 
+    /// What the server answers to a lookup of the link, as a modified client would read it.
+    async fn raw_lookup(&self, link: &str) -> Value {
+        let (token, _) = chat_core::crypto::invite_keys(&chat_core::engine::invites::parse_invite_link(link).unwrap());
+        let body = serde_json::json!({ "token": chat_core::crypto::b64(token) });
+        self.core.run(move |i| async move { i.session()?.api.post("/v1/invites/lookup", &body).await }).await.unwrap()
+    }
+
     async fn links(&self) -> Vec<CallLink> {
         self.core.run(|i| async move { i.list_call_links() }).await.unwrap()
     }
@@ -145,6 +152,9 @@ async fn call_links() {
     let p = cris.preview(&link).await;
     assert!(p.banned && !p.requested);
     assert_eq!(cris.join(&link).await.unwrap_err().code, ErrorCode::Banned);
+    // The blob of a link with approval has no key in it, and the apps need it to say so.
+    let raw = cris.raw_lookup(&link).await;
+    assert!(raw["banned"] == true && raw["approval"] == true && raw["blob"].is_string(), "the blob stays: {raw}");
 
     // --- the call ------------------------------------------------------------------------------
     let conv = cl.conversation_id.clone();
@@ -179,4 +189,36 @@ async fn call_links() {
     assert!(ana.links().await.is_empty());
     bob.wait_links("deleted", |l| l.is_empty()).await;
     assert!(cris.join(&new_link).await.is_err(), "a deleted call link lets nobody in");
+}
+
+/// A call link anyone may enter keeps its link when somebody is removed: the server gives that
+/// account no blob (it holds the group's new key) and it does not get back in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_participant_gets_nothing_from_the_link() {
+    if server().is_empty() {
+        eprintln!("CHATAPP_E2E_SERVER not set, skipping");
+        return;
+    }
+    let ana = Client::new("ana").await;
+    let bob = Client::new("bob").await;
+    let cris = Client::new("cris").await;
+    let req = CreateCallLinkRequest { name: "Open room".into(), approval: false, expires_at: None };
+    let cl = ana.core.run(move |i| async move { i.create_call_link(req).await }).await.unwrap();
+    let link = cl.link.clone().unwrap();
+    assert!(bob.raw_lookup(&link).await["blob"].is_string());
+    assert_eq!(bob.join(&link).await.unwrap().status, "joined");
+    let (conv, id) = (cl.conversation_id.clone(), bob.account.account_id.clone());
+    ana.core.run(move |i| async move { i.remove_group_member(&conv, &id).await }).await.unwrap();
+
+    let raw = bob.raw_lookup(&link).await;
+    assert!(raw["banned"] == true && raw["blob"].is_null(), "no blob for a banned account: {raw}");
+    let p = bob.preview(&link).await;
+    assert!(p.banned && !p.is_member);
+    assert_eq!(p.name, "Open room", "what this device already knew");
+    assert!(p.call_link.is_some());
+    assert_eq!(bob.join(&link).await.unwrap_err().code, ErrorCode::Banned);
+    // Nothing changes for anyone else.
+    let raw = cris.raw_lookup(&link).await;
+    assert!(raw["banned"] == false && raw["blob"].is_string());
+    assert_eq!(cris.join(&link).await.unwrap().status, "joined");
 }

@@ -1576,7 +1576,7 @@ async fn group_invite_links() {
     assert_eq!(err.code.as_str(), "not_found");
     let l = new_link.clone();
     let p = erin.core.run(move |i| async move { i.preview_group_invite(&l).await }).await.unwrap();
-    assert_eq!(p.name, "Invite club");
+    assert_eq!(p.name, "Invite club", "a link with approval has no group key in its blob: the preview stays");
     let _ = gid;
 
     // Rejected and removed accounts are banned: no rejoining by link until an admin lifts it.
@@ -2490,6 +2490,95 @@ async fn calls_with_strangers_follow_the_server() {
     assert_eq!(relay, false);
     assert!(sdp.contains("192.168.7.20"), "{sdp}");
     assert_eq!(ices, [both, host_only]);
+}
+
+/// The server's `calls_relay_policy` setting (admin API, announced in `/v1/info`, read by the
+/// core when its connection comes up) decides whether the user's own relay-only choice counts,
+/// in one-to-one and in group calls. The choice itself is never changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_follow_the_relay_policy() {
+    if server().is_empty() {
+        return;
+    }
+    let url = server();
+    const HOST: &str = "candidate:1 1 udp 2122260223 192.168.7.20 50000 typ host generation 0";
+    const RELAY: &str = "candidate:3 1 udp 41885439 198.51.100.9 3478 typ relay raddr 0.0.0.0 rport 0";
+    assert_eq!(server_info().await["calls_relay_policy"], "user", "/v1/info announces the setting; the users decide by default");
+    let (status, _) = admin_request("PUT", "/v1/admin/settings", Some(serde_json::json!({ "calls_relay_policy": "never" }))).await;
+    assert_eq!(status, 400, "an unknown value is refused");
+
+    let bob_dir = tempfile::tempdir().unwrap();
+    let (mut bob, ana) = (Client::at("bob", bob_dir.path()), Client::new("ana"));
+    let acc = register_all(&url, &[&bob, &ana]).await;
+    let (b, a, a_dev) = (acc[0].account_id.clone(), acc[1].account_id.clone(), acc[1].device_id);
+    direct_conv(&bob, &acc[1].number).await;
+    direct_conv(&ana, &acc[0].number).await;
+    let req: CreateGroupRequest = serde_json::from_value(serde_json::json!({ "name": "relay policy", "member_account_ids": [a.clone()] })).unwrap();
+    let group = bob.core.run(move |i| async move { i.create_group(req).await }).await.unwrap().id;
+
+    // What Bob's UI is told about Ana (an incoming call, her place in a group call) and the
+    // candidates that reach her from him in both kinds of call.
+    async fn seen(bob: &Client, ana: &Client, ids: (&str, &str, u32), group: &str, tag: &'static str) -> (Value, Value, bool, bool) {
+        let (b, a, a_dev) = ids;
+        let ice = serde_json::json!({ "candidates": [{ "candidate": HOST, "sdpMid": "0" }, { "candidate": RELAY, "sdpMid": "0" }] });
+        call_offer(ana, b, tag).await;
+        let offer = bob.wait_event("the call", move |n, v| n == "call_signal" && v["call_id"] == tag && v["kind"] == "offer").await;
+        let req: chat_core::engine::CallSignalRequest =
+            serde_json::from_value(serde_json::json!({ "account_id": a, "call_id": tag, "kind": "ice", "data": ice })).unwrap();
+        bob.core.run(move |i| async move { i.call_signal(req).await }).await.unwrap();
+        let direct = ana.wait_event("ICE", move |n, v| n == "call_signal" && v["call_id"] == tag && v["kind"] == "ice").await;
+
+        let req: chat_core::engine::GroupCallStartRequest = serde_json::from_value(serde_json::json!({ "conversation_id": group, "video": false })).unwrap();
+        let call_id = bob.core.run(move |i| async move { i.group_call_start(req).await }).await.unwrap().call_id;
+        let cid = call_id.clone();
+        let ringing = ana.wait_event("the group call", move |n, v| n == "group_call" && v["call_id"] == cid.as_str()).await;
+        let req: chat_core::engine::GroupCallJoinRequest =
+            serde_json::from_value(serde_json::json!({ "conversation_id": ringing["conversation_id"], "call_id": call_id, "video": false })).unwrap();
+        ana.core.run(move |i| async move { i.group_call_join(req).await }).await.unwrap();
+        let (cid, ana_id) = (call_id.clone(), a.to_string());
+        let has_ana = move |v: &Value| v["participants"].as_array().and_then(|l| l.iter().find(|p| p["account_id"] == ana_id.as_str()).cloned());
+        let find = has_ana.clone();
+        let joined = bob.wait_event("ana in the group call", move |n, v| n == "group_call" && v["call_id"] == cid.as_str() && find(v).is_some()).await;
+        let req: chat_core::engine::GroupCallSignalRequest = serde_json::from_value(
+            serde_json::json!({ "conversation_id": group, "call_id": call_id, "account_id": a, "device_id": a_dev, "kind": "ice", "data": ice }),
+        )
+        .unwrap();
+        bob.core.run(move |i| async move { i.group_call_signal(req).await }).await.unwrap();
+        let cid = call_id.clone();
+        let pair = ana.wait_event("pair ICE", move |n, v| n == "group_call_signal" && v["call_id"] == cid.as_str() && v["kind"] == "ice").await;
+        for (c, conv) in [(bob, group.to_string()), (ana, ringing["conversation_id"].as_str().unwrap().to_string())] {
+            c.core.run(move |i| async move { i.group_call_leave(&conv) }).await.unwrap();
+        }
+        let has_host = |v: &Value| v["data"].to_string().contains("192.168.7.20");
+        (offer["relay"].clone(), has_ana(&joined).unwrap()["relay"].clone(), has_host(&direct), has_host(&pair))
+    }
+    let ids = (b.as_str(), a.as_str(), a_dev);
+
+    // --- the users decide (the default): Bob's relay-only choice is respected -------------------
+    let p: chat_core::engine::CallSettingsPatch = serde_json::from_value(serde_json::json!({ "relay_only": true })).unwrap();
+    bob.core.run(move |i| async move { i.set_call_settings(p).await }).await.unwrap();
+    assert_eq!(seen(&bob, &ana, ids, &group, "policy-user").await, (true.into(), true.into(), false, false));
+
+    // --- direct: his choice is ignored for calls, and kept --------------------------------------
+    let _reset = SettingReset("calls_relay_policy");
+    let (status, settings) = admin_request("PUT", "/v1/admin/settings", Some(serde_json::json!({ "calls_relay_policy": "direct" }))).await;
+    assert_eq!(status, 200, "{settings}");
+    assert_eq!(settings["calls_relay_policy"], serde_json::json!({ "value": "direct", "source": "override" }));
+    assert_eq!(server_info().await["calls_relay_policy"], "direct");
+    bob = restart(bob, bob_dir.path()).await;
+    let changed = bob.wait_event("the policy", |n, v| n == "call_settings_changed" && v["relay_policy"] == "direct").await;
+    assert_eq!(changed["relay_only"], true, "the user's own setting is not touched");
+    assert_eq!(seen(&bob, &ana, ids, &group, "policy-direct").await, (false.into(), false.into(), true, true));
+
+    // --- relay: every call is relayed, also for someone who did not choose it --------------------
+    let p: chat_core::engine::CallSettingsPatch = serde_json::from_value(serde_json::json!({ "relay_only": false })).unwrap();
+    bob.core.run(move |i| async move { i.set_call_settings(p).await }).await.unwrap();
+    let (status, _) = admin_request("PUT", "/v1/admin/settings", Some(serde_json::json!({ "calls_relay_policy": "relay" }))).await;
+    assert_eq!(status, 200);
+    bob = restart(bob, bob_dir.path()).await;
+    let changed = bob.wait_event("the policy", |n, v| n == "call_settings_changed" && v["relay_policy"] == "relay").await;
+    assert_eq!(changed["relay_only"], false);
+    assert_eq!(seen(&bob, &ana, ids, &group, "policy-relay").await, (true.into(), true.into(), false, false));
 }
 
 /// The server's `calls_large_enabled` setting (admin API): large group calls go through the

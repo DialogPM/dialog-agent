@@ -9,8 +9,9 @@
 //! temporary mode is on. Restoring reads the whole file once to check it before it applies
 //! anything, so a damaged or altered file changes nothing.
 //!
-//! The folder keeps the last `keep` backups of this account (older ones are deleted). The
-//! file names carry a tag of the account (from its backup key, so it says nothing to others)
+//! The folder keeps the last `keep` backups of this account (older ones are deleted), except
+//! that a backup of an account that lost its history does not push out the ones that still have
+//! it ([`outdated`]). The file names carry a tag of the account (from its backup key, so it says nothing to others)
 //! so that two accounts sharing a folder never delete each other's backups. With the user's
 //! consent, the emergency password deletes them too (`purge_for_guard`, engine/sensitive.rs),
 //! and so does the destruction of the account's profile (crate::profiles).
@@ -96,6 +97,73 @@ impl Drop for PartFile {
             let _ = crate::platform::fs::remove_file(&self.path);
         }
     }
+}
+
+/// Accounts with fewer messages than this in every backup rotate as they always did.
+const HISTORY_MIN: u64 = 50;
+/// A backup is shrunken when an older one has more than this many times its messages.
+const SHRUNKEN: u64 = 4;
+/// After this long, a history that stayed small is what the account has.
+const ACCEPT_MS: i64 = 30 * DAY_MS;
+
+/// A backup in the folder, for the choice of which ones go.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Kept {
+    created_at: i64,
+    /// None: the file could not be read.
+    messages: Option<u64>,
+}
+
+/// Which backups of `files` (oldest first) are deleted so that `keep` stay: their places.
+///
+/// Normally all but the last `keep`. But after a reinstall, a wiped profile or a loss of data
+/// the account has next to nothing, and its backups would soon have replaced the only ones that
+/// hold the history. So a backup is *shrunken* when an older one in the folder has at least
+/// [`HISTORY_MIN`] messages and more than [`SHRUNKEN`] times its own, and while the newest
+/// backups are shrunken:
+///
+/// - the last `keep` of the others stay, however many shrunken ones follow;
+/// - of the shrunken ones stay the last `keep`, and the first, which says since when.
+///
+/// So never more than `2 * keep + 1` files. It ends in one of two ways: the history is back
+/// (restored, or grown again) and a backup is not shrunken any more, or it stayed small for
+/// [`ACCEPT_MS`] and is taken for what the user wants (they deleted it, and old backups must
+/// not keep it for ever). Then the last `keep` stay, the shrunken ones leaving first when the
+/// history is back.
+///
+/// Backups made by hand follow the same rule: one is always written and kept, and it does not
+/// push out the history either. A file that cannot be read may be the one that matters: while
+/// there is one, nothing goes until there are more than `2 * keep + 1`.
+fn outdated(files: &[Kept], keep: usize) -> Vec<usize> {
+    let keep = keep.max(1);
+    let all_but_last = |v: &[usize], n: usize| v[..v.len().saturating_sub(n)].to_vec();
+    let every: Vec<usize> = (0..files.len()).collect();
+    if files.iter().any(|f| f.messages.is_none()) {
+        return all_but_last(&every, 2 * keep + 1);
+    }
+    let mut most = 0;
+    let shrunken: Vec<bool> = files
+        .iter()
+        .map(|f| {
+            let n = f.messages.unwrap_or(0);
+            let lost = most >= HISTORY_MIN && n.saturating_mul(SHRUNKEN) < most;
+            most = most.max(n);
+            lost
+        })
+        .collect();
+    // The first file is never shrunken, so there is a last one that is not.
+    let Some(last) = shrunken.iter().rposition(|s| !s) else { return Vec::new() };
+    let since = &every[last + 1..];
+    if let (Some(first), Some(newest)) = (since.first(), since.last()) {
+        if files[*newest].created_at.saturating_sub(files[*first].created_at) >= ACCEPT_MS {
+            return all_but_last(&every, keep);
+        }
+    }
+    let (small, full): (Vec<usize>, Vec<usize>) = every[..=last].iter().partition(|i| shrunken[**i]);
+    let order: Vec<usize> = small.into_iter().chain(full).collect();
+    let mut gone = all_but_last(&order, keep);
+    gone.extend(all_but_last(since, keep).into_iter().skip(1));
+    gone
 }
 
 /// The content of [`PURGE_FILE`].
@@ -450,11 +518,8 @@ impl Inner {
                 s.last_size = Some(r.size);
                 s.last_error = None;
                 // Only after a good backup: never down to none because the new one failed.
-                if let Ok(files) = self.backup_files(&folder) {
-                    let extra = files.len().saturating_sub(s.keep.max(1) as usize);
-                    for old in &files[..extra] {
-                        let _ = crate::platform::fs::remove_file(old);
-                    }
+                if let Err(e) = self.prune_backups(&folder, s.keep as usize) {
+                    log::warn!("local backup: old backups not cleared: {e}");
                 }
                 self.emit("local_backup_done", r);
             }
@@ -465,6 +530,26 @@ impl Inner {
         }
         self.save_backup_settings(&s)?;
         result
+    }
+
+    /// Deletes the backups of this account that are not to be kept any more ([`outdated`]).
+    fn prune_backups(&self, folder: &Path, keep: usize) -> Result<()> {
+        let key = self.session()?.keys.backup_key;
+        let files = self.backup_files(folder)?;
+        if files.len() <= keep.max(1) {
+            return Ok(());
+        }
+        let kept: Vec<Kept> = files
+            .iter()
+            .map(|f| match crate::platform::fs::File::open(f).map_err(Into::into).and_then(|f| fmt::read_end(&key, f)) {
+                Ok((h, end)) => Kept { created_at: h.created_at, messages: Some(end.messages) },
+                Err(_) => Kept { created_at: 0, messages: None },
+            })
+            .collect();
+        for i in outdated(&kept, keep) {
+            let _ = crate::platform::fs::remove_file(&files[i]);
+        }
+        Ok(())
     }
 
     async fn write_backup(&self, folder: &Path, with_media: bool) -> Result<LocalBackupResult> {
@@ -1118,6 +1203,115 @@ mod tests {
             assert!(!names(&f).contains(&part) && names(&f).contains(&r.file_name), "{:?}", names(&f));
             assert!(names(&f).contains(&OTHER.to_string()), "another account's files are not ours to clear");
             assert!(!restored.exists());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        core.shutdown().await;
+    }
+
+    /// The places that stay, for backups made a day apart.
+    fn stay(messages: &[u64], keep: usize) -> Vec<usize> {
+        let files: Vec<Kept> = messages.iter().enumerate().map(|(d, n)| Kept { created_at: d as i64 * DAY_MS, messages: Some(*n) }).collect();
+        let gone = outdated(&files, keep);
+        (0..files.len()).filter(|i| !gone.contains(i)).collect()
+    }
+
+    /// The message counts in the folder after a backup a day, each run clearing what it should.
+    fn after_runs(runs: impl IntoIterator<Item = u64>, keep: usize) -> Vec<u64> {
+        let mut files: Vec<Kept> = Vec::new();
+        for (day, n) in runs.into_iter().enumerate() {
+            files.push(Kept { created_at: day as i64 * DAY_MS, messages: Some(n) });
+            let gone = outdated(&files, keep);
+            files = files.iter().enumerate().filter(|(i, _)| !gone.contains(i)).map(|(_, f)| *f).collect();
+            assert!(files.len() <= 2 * keep + 1, "{files:?}");
+            assert_eq!(files.last().unwrap().messages, Some(n), "the backup just made always stays");
+        }
+        files.iter().map(|f| f.messages.unwrap()).collect()
+    }
+
+    #[test]
+    fn backups_rotate_as_before_while_the_history_is_there() {
+        assert_eq!(stay(&[100, 110, 120, 130], 2), [2, 3]);
+        assert_eq!(stay(&[100, 110], 5), [0, 1]);
+        assert_eq!(stay(&[100, 110], 0), [1], "never none");
+        // Growing fast, and losing part of it.
+        assert_eq!(stay(&[1, 60, 5000, 90_000], 1), [3]);
+        assert_eq!(stay(&[1000, 900, 500, 300], 2), [2, 3]);
+        // A small account, whatever happens to it.
+        assert_eq!(stay(&[49, 0, 3, 0], 2), [2, 3]);
+        assert_eq!(after_runs([0; 40], 2), [0, 0]);
+    }
+
+    #[test]
+    fn a_shrunken_backup_does_not_push_out_the_history() {
+        assert_eq!(stay(&[1000, 1010, 3], 2), [0, 1, 2]);
+        assert_eq!(stay(&[1000, 1010, 3], 1), [1, 2]);
+        // Day after day: the history stays, and the number of files has a limit.
+        assert_eq!(after_runs([1000, 1010, 1, 2, 3, 4, 5, 6, 7, 8], 2), [1000, 1010, 1, 7, 8]);
+        assert_eq!(after_runs([1000, 1010, 1, 2, 3, 4, 5, 6, 7, 8], 1), [1010, 1, 8]);
+        // Restored: the small ones leave first, then it goes on as before.
+        assert_eq!(after_runs([1000, 1010, 1, 2, 3, 1020], 2), [1010, 1020]);
+        assert_eq!(after_runs([1000, 1, 2, 1020], 3), [1000, 2, 1020]);
+        assert_eq!(after_runs([1000, 1010, 1, 2, 3, 1020, 1030], 2), [1020, 1030]);
+    }
+
+    #[test]
+    fn a_history_that_stays_small_is_accepted_in_the_end() {
+        let runs = |days: u64| [1000, 1010].into_iter().chain(1..=days);
+        assert_eq!(after_runs(runs(30), 2), [1000, 1010, 1, 29, 30]);
+        assert_eq!(after_runs(runs(31), 2), [30, 31]);
+        assert_eq!(after_runs(runs(90), 2), [89, 90]);
+    }
+
+    #[test]
+    fn a_backup_that_cannot_be_read_is_not_taken_for_an_empty_one() {
+        let f = |messages| Kept { created_at: 0, messages };
+        assert!(outdated(&[f(None), f(Some(1)), f(Some(2))], 1).is_empty());
+        assert_eq!(outdated(&[f(None), f(Some(1)), f(Some(2)), f(Some(3))], 1), [0]);
+    }
+
+    /// The whole way: the counts are read from the files, scheduled or by hand.
+    #[tokio::test]
+    async fn after_a_loss_of_data_the_good_backups_stay_in_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("out");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (core, _) = core(&dir.path().join("data"));
+        let f = folder.clone();
+        core.run(move |i| async move {
+            let tag = account(&i, &f, 450)?;
+            i.local_backup_set_settings(patch(json!({ "keep": 1 })))?;
+            // Named as if made on day `n` (names go by the second).
+            let run = |n: u32| {
+                let (i, f, tag) = (i.clone(), f.clone(), tag.clone());
+                async move {
+                    let r = i.local_backup_run().await.unwrap();
+                    let name = format!("{PREFIX}{tag}-202001{n:02}-000000.{EXTENSION}");
+                    std::fs::rename(&r.path, f.join(&name)).unwrap();
+                    (name, r.messages)
+                }
+            };
+            let (good, n) = run(1).await;
+            assert_eq!(n, 450);
+            let key = i.session()?.keys.backup_key;
+            let (_, end) = fmt::read_end(&key, std::fs::File::open(f.join(&good))?)?;
+            assert_eq!(end.messages, 450);
+
+            i.db.borrow().conn.execute("DELETE FROM messages WHERE rowid > (SELECT MIN(rowid) + 1 FROM messages)", [])?;
+            let (first, n) = run(2).await;
+            assert_eq!(n, 2);
+            for day in 3..8 {
+                run(day).await;
+            }
+            let left = names(&f);
+            assert_eq!(left.len(), 3, "{left:?}");
+            assert!(left.contains(&good) && left.contains(&first), "{left:?}");
+
+            // The history is back: one backup again.
+            i.local_backup_restore(&f.join(&good).to_string_lossy()).await?;
+            let r = i.local_backup_run().await?;
+            assert_eq!((r.messages, names(&f)), (450, vec![r.file_name]));
             Ok(())
         })
         .await

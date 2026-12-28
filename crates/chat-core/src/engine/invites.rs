@@ -19,7 +19,8 @@
 //! the members; whoever wants to read it has to join, and shows in the member list.
 //!
 //! S lives in the encrypted group metadata, so every admin's device can show and update the
-//! link. Removing a member replaces the link (the removed member knew it).
+//! link. Removing a member replaces the link (the removed member knew it); a conference or a
+//! call link keeps its own, and the server then no longer gives the blob to that account.
 
 use std::rc::Rc;
 
@@ -34,7 +35,7 @@ use crate::content::{AvatarRef, GroupChange};
 use crate::crypto::{self, b64, unb64};
 use crate::error::{CoreError, ErrorCode, Result};
 use crate::model::GroupInfo;
-use crate::util::now_ms;
+use crate::util::{is_id, now_ms};
 
 const LINK_PREFIX: &str = "chatapp://join/";
 /// The web form of a link, for groups on [`WEB_LINK_SERVER`] (the site's /join/ page).
@@ -340,10 +341,15 @@ impl Inner {
         self.group_info(&req.conversation_id)
     }
 
-    async fn lookup_invite(&self, secret: &[u8; 16]) -> Result<(serde_json::Value, InviteBlob, [u8; 32])> {
+    /// Asks the server what a link leads to. No blob: an admin removed us from the group (or
+    /// rejected our request), and the server keeps from us what the link opens.
+    async fn lookup_invite(&self, secret: &[u8; 16]) -> Result<(serde_json::Value, Option<InviteBlob>, [u8; 32])> {
         let (token, blob_key) = crypto::invite_keys(secret);
         let res: serde_json::Value = self.session()?.api.post("/v1/invites/lookup", &json!({ "token": b64(token) })).await?;
         let sealed = unb64(res["blob"].as_str().unwrap_or_default())?;
+        if sealed.is_empty() && res["banned"].as_bool().unwrap_or(false) && res["group_id"].as_str().is_some_and(is_id) {
+            return Ok((res, None, token));
+        }
         let plain = crypto::aead_open(&blob_key, &sealed, BLOB_AAD).map_err(|_| invalid_link())?;
         let mut blob: InviteBlob = serde_json::from_slice(&plain)?;
         blob.name = crate::sanitize::clean_display_text(&blob.name, 100);
@@ -352,13 +358,14 @@ impl Inner {
         if Some(blob.group_id.as_str()) != res["group_id"].as_str() {
             return Err(invalid_link());
         }
-        Ok((res, blob, token))
+        Ok((res, Some(blob), token))
     }
 
     /// What a link leads to, before joining.
     pub async fn preview_group_invite(&self, link: &str) -> Result<InvitePreview> {
         let secret = parse_invite_link(link)?;
         let (res, blob, _) = self.lookup_invite(&secret).await?;
+        let Some(blob) = blob else { return self.banned_preview(&res) };
         let is_member = res["is_member"].as_bool().unwrap_or(false);
         let conversation_id = if is_member { self.conversation_id_for_group(&blob.group_id)? } else { None };
         let member_count = res["member_count"].as_i64().unwrap_or(0);
@@ -378,10 +385,36 @@ impl Inner {
         })
     }
 
+    /// The preview for someone the group's admins keep out: that they do, with what this device
+    /// already knew of the group.
+    fn banned_preview(&self, res: &serde_json::Value) -> Result<InvitePreview> {
+        let gid = res["group_id"].as_str().unwrap_or_default();
+        let name = self.group_row(gid)?.map(|g| g.name).filter(|n| !n.is_empty());
+        let call_link = self.call_link_meta(gid);
+        self.note_join_request_state(gid, res)?;
+        Ok(InvitePreview {
+            conference: None,
+            call_link: call_link.as_ref().map(|c| super::call_links::preview_of(c, now_ms())),
+            group_id: gid.to_string(),
+            name: name.unwrap_or_else(|| "Group".into()),
+            description: String::new(),
+            member_count: res["member_count"].as_i64().unwrap_or(0),
+            approval: res["approval"].as_bool().unwrap_or(false),
+            is_member: false,
+            requested: false,
+            banned: true,
+            conversation_id: None,
+        })
+    }
+
     /// Joins with a link (or asks the admins, when the link requires approval).
     pub async fn join_group_by_link(&self, link: &str) -> Result<JoinResult> {
         let secret = parse_invite_link(link)?;
         let (found, blob, token) = self.lookup_invite(&secret).await?;
+        let Some(blob) = blob else {
+            self.note_join_request_state(found["group_id"].as_str().unwrap_or_default(), &found)?;
+            return Err(CoreError::new(ErrorCode::Banned, "an admin removed you from this group"));
+        };
         let (_, blob_key) = crypto::invite_keys(&secret);
         // A conference takes a limited number of people, until it is over (the server knows
         // neither: honest clients stop here, see engine/conferences.rs).

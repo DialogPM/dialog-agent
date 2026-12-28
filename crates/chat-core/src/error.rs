@@ -69,6 +69,15 @@ pub enum ErrorCode {
     /// The identity key in a scanned code, link or contact card is not the key of the account
     /// (engine/trust.rs): the contact was not added.
     KeyMismatch,
+    /// The metadata of a photo or video could not be removed (engine/attachments.rs): it was
+    /// not sent. The user can still send it unchanged, as a file.
+    MediaMetadata,
+    /// The user's proxy (crate::proxy) does not answer. There is no direct connection instead.
+    ProxyUnreachable,
+    /// The proxy wants a user name and password, or other ones.
+    ProxyAuthFailed,
+    /// The proxy answers, but does not get through to the server.
+    ProxyServerUnreachable,
     /// The operation exists in the contract but not in this version yet.
     NotSupported,
     Internal,
@@ -114,6 +123,10 @@ impl ErrorCode {
             ErrorCode::AssistantBadUrl => "assistant_bad_url",
             ErrorCode::KeystoreUnavailable => "keystore_unavailable",
             ErrorCode::KeyMismatch => "key_mismatch",
+            ErrorCode::MediaMetadata => "media_metadata",
+            ErrorCode::ProxyUnreachable => "proxy_unreachable",
+            ErrorCode::ProxyAuthFailed => "proxy_auth_failed",
+            ErrorCode::ProxyServerUnreachable => "proxy_server_unreachable",
             ErrorCode::NotSupported => "not_supported",
             ErrorCode::Internal => "internal",
         }
@@ -136,8 +149,9 @@ impl CoreError {
     pub fn network(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Network, message)
     }
+    /// The server could not be reached, directly or through the user's proxy.
     pub fn is_network(&self) -> bool {
-        self.code == ErrorCode::Network
+        matches!(self.code, ErrorCode::Network | ErrorCode::ProxyUnreachable | ErrorCode::ProxyAuthFailed | ErrorCode::ProxyServerUnreachable)
     }
 
     /// Prefixes the message with the step that failed, keeping the error code.

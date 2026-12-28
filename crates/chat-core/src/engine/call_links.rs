@@ -477,15 +477,22 @@ impl Inner {
         self.set_group_invite(SetInviteRequest { conversation_id: conv_id.to_string(), enabled: true, approval: None, reset: true }).await?;
         let key = format!("{DENIED_KEY}{gid}");
         let denied: Vec<String> = self.db.borrow().kv_get_json(&key)?.unwrap_or_default();
+        let mut lifted = Vec::new();
         for account in &denied {
             match self.session()?.api.delete::<()>(&format!("/v1/groups/{gid}/bans/{account}"), None).await {
-                Ok(()) => {}
+                Ok(()) => lifted.push(account.clone()),
                 Err(e) if e.code == ErrorCode::NotFound => {}
                 Err(e) => log::warn!("call link {gid}: lifting a ban: {e}"),
             }
         }
         self.db.borrow().kv_delete(&key)?;
         self.sync_group(&gid, None).await?;
+        // Among them, those who had been in and were removed (engine/attest.rs).
+        let removed = self.attested(&gid).map(|a| a.removed).unwrap_or_default();
+        lifted.retain(|a| removed.contains(a));
+        if !lifted.is_empty() {
+            self.readmit_removed(&gid, &lifted)?;
+        }
         self.call_link_result(conv_id, &gid)
     }
 
@@ -680,7 +687,7 @@ mod tests {
         .unwrap();
         core.run(|i| async move {
             let attest = |gid: &str, admin: &str, member: &str| {
-                let a = Attested { revision: 1, members: [(admin.to_string(), "admin".to_string()), (member.to_string(), "member".to_string())].into(), tofu: false };
+                let a = Attested { revision: 1, members: [(admin.to_string(), "admin".to_string()), (member.to_string(), "member".to_string())].into(), ..Default::default() };
                 i.db.borrow().kv_set_json(&format!("group_attested:{gid}"), &a)
             };
             let hidden = CallLinkMeta { deleted: true, ..meta() };

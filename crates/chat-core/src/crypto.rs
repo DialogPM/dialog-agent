@@ -34,13 +34,14 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{CoreError, ErrorCode, Result};
 
-type HmacSha256 = Hmac<Sha256>;
+pub(crate) type HmacSha256 = Hmac<Sha256>;
 type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
 type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
 
 const HKDF_SALT: &[u8] = b"ChatApp key derivation v1";
 const WRAP_AAD: &[u8] = b"chatapp-account-key-v1";
 pub const RECOVERY_SIGNATURE_PREFIX: &[u8] = b"chatapp-recover-v1:";
+pub const PASSKEY_DEVICE_SIGNATURE_PREFIX: &[u8] = b"chatapp-passkey-device-v1:";
 
 pub fn b64(data: impl AsRef<[u8]>) -> String {
     STANDARD.encode(data)
@@ -244,13 +245,38 @@ pub struct AccountKeys {
     pub backup_key: [u8; 32],
 }
 
+impl Zeroize for AccountKeys {
+    /// The recovery key wipes itself when dropped (ed25519-dalek). libsignal's private key
+    /// cannot: it is a plain `Copy` value, so this copy is overwritten with a fixed key (the
+    /// copies libsignal makes while it works are out of reach).
+    fn zeroize(&mut self) {
+        self.vault_key.zeroize();
+        self.profile_key.zeroize();
+        self.device_name_key.zeroize();
+        self.backup_key.zeroize();
+        if let Ok(blank) = PrivateKey::deserialize(&[0x40; 32]) {
+            self.identity = IdentityKeyPair::new(*self.identity.identity_key(), blank);
+            // Keeps the compiler from dropping a write to memory nobody reads again.
+            std::hint::black_box(&self.identity);
+        }
+    }
+}
+
+impl Drop for AccountKeys {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for AccountKeys {}
+
 impl AccountKeys {
     pub fn derive(secret: &AccountSecret) -> Result<Self> {
-        let identity_bytes = hkdf32(&secret.0, "chatapp/identity");
-        let private = PrivateKey::deserialize(&identity_bytes)?;
+        let identity_bytes = zeroize::Zeroizing::new(hkdf32(&secret.0, "chatapp/identity"));
+        let private = PrivateKey::deserialize(&identity_bytes[..])?;
         let public = private.public_key()?;
         let identity = IdentityKeyPair::new(IdentityKey::new(public), private);
-        let recovery = ed25519_dalek::SigningKey::from_bytes(&hkdf32(&secret.0, "chatapp/recovery"));
+        let recovery = ed25519_dalek::SigningKey::from_bytes(&zeroize::Zeroizing::new(hkdf32(&secret.0, "chatapp/recovery")));
         Ok(Self {
             identity,
             recovery,
@@ -270,6 +296,13 @@ impl AccountKeys {
         let mut msg = RECOVERY_SIGNATURE_PREFIX.to_vec();
         msg.extend_from_slice(challenge);
         self.recovery.sign(&msg).to_bytes()
+    }
+
+    /// Proves to the server, when a passkey adds a device, that its copy of the account key
+    /// was opened (docs/API.md, "Adding a device with a passkey").
+    pub fn sign_passkey_device(&self, recover_challenge: &[u8], passkey_challenge: &[u8]) -> [u8; 64] {
+        use ed25519_dalek::Signer;
+        self.recovery.sign(&[PASSKEY_DEVICE_SIGNATURE_PREFIX, recover_challenge, passkey_challenge].concat()).to_bytes()
     }
 }
 
@@ -353,7 +386,10 @@ pub fn derive_password_keys(password: &str, kdf: &KdfParams) -> Result<PasswordK
 /// with its own random salt (kept only on this device) and a domain prefix, so it shares
 /// nothing with the keys derived for the server.
 pub fn derive_local_db_key(password: &str, kdf: &KdfParams) -> Result<[u8; 32]> {
-    if kdf.alg != "argon2id" || kdf.m > 1024 * 1024 || kdf.t > 20 || kdf.p > 8 || kdf.m < 8 * 1024 {
+    // The floor is what every version of the app wrote (`KdfParams::new_random`): a lock file
+    // with less was not written by the app, and opening it would teach whoever put it there a
+    // cheap hash of the password.
+    if kdf.alg != "argon2id" || kdf.m > 1024 * 1024 || kdf.t > 20 || !(1..=8).contains(&kdf.p) || kdf.m < MIN_KDF_M || kdf.t < MIN_KDF_T {
         return Err(CoreError::invalid("unsupported local kdf parameters"));
     }
     let salt = unb64(&kdf.salt)?;
@@ -744,6 +780,30 @@ mod tests {
         assert_ne!(a.vault_key, a.profile_key);
         assert_ne!(a.device_name_key, a.vault_key);
         assert_ne!(a.backup_key, a.vault_key);
+    }
+
+    #[test]
+    fn account_keys_are_wiped() {
+        let mut k = AccountKeys::derive(&AccountSecret([5u8; 32])).unwrap();
+        let private = k.identity.private_key().serialize();
+        k.zeroize();
+        for key in [&k.vault_key, &k.profile_key, &k.device_name_key, &k.backup_key] {
+            assert_eq!(key, &[0u8; 32]);
+        }
+        assert_ne!(k.identity.private_key().serialize(), private);
+        fn wipes_itself<T: ZeroizeOnDrop>() {}
+        wipes_itself::<AccountKeys>();
+        wipes_itself::<ed25519_dalek::SigningKey>();
+    }
+
+    #[test]
+    fn a_weak_local_kdf_is_refused() {
+        let app = KdfParams::new_random();
+        assert_eq!((app.m, app.t, app.p), (MIN_KDF_M, MIN_KDF_T, 1));
+        assert!(derive_local_db_key("x", &app).is_ok());
+        for weak in [KdfParams { m: 8192, ..app.clone() }, KdfParams { m: MIN_KDF_M - 1, ..app.clone() }, KdfParams { t: 2, ..app.clone() }, KdfParams { p: 0, ..app.clone() }] {
+            assert!(derive_local_db_key("x", &weak).is_err(), "{weak:?}");
+        }
     }
 
     #[test]

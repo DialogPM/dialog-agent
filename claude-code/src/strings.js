@@ -27,6 +27,11 @@ const en = {
   none: "none yet",
   defaultModel: "default",
   ask: (/** @type {string} */ tool) => `Claude wants to use ${tool}.`,
+  fullInput: (/** @type {string} */ tool, /** @type {number} */ i, /** @type {number} */ n) => `${tool}: full input, part ${i} of ${n}`,
+  inputAbove: (/** @type {number} */ chars, /** @type {number} */ n) =>
+    `The full input is too long for this question (${chars} characters): it is in the ${n === 1 ? "message" : `${n} messages`} directly above. Read all of it before you approve.`,
+  tooLong: (/** @type {string} */ tool, /** @type {number} */ chars) =>
+    `Claude wanted to use ${tool} with an input too long to review here (${chars} characters). It was refused automatically.`,
   commands: {
     stop: "Stop the current task",
     new: "Start over with a clean Claude conversation",
@@ -59,6 +64,11 @@ const ro = {
   none: "încă niciuna",
   defaultModel: "implicit",
   ask: (tool) => `Claude vrea să folosească ${tool}.`,
+  fullInput: (tool, i, n) => `${tool}: conținutul complet, partea ${i} din ${n}`,
+  inputAbove: (chars, n) =>
+    `Conținutul complet nu încape în această întrebare (${chars} caractere): este în ${n === 1 ? "mesajul" : `cele ${n} mesaje`} de deasupra. Citește-l în întregime înainte să aprobi.`,
+  tooLong: (tool, chars) =>
+    `Claude a vrut să folosească ${tool} cu un conținut prea lung ca să poată fi verificat aici (${chars} caractere). A fost refuzat automat.`,
   commands: {
     stop: "Oprește sarcina curentă",
     new: "De la capăt, cu o conversație Claude nouă",
@@ -78,5 +88,7 @@ export function strings(lang) {
 export const TO_CLAUDE = {
   denied: "The user denied this action.",
   expired: "The user did not answer in time; the action was not approved.",
+  tooLong: (/** @type {number} */ chars, /** @type {number} */ max) =>
+    `The action was refused without asking the user: its input is too long for them to review (${chars} characters, at most ${max}). Split it into smaller steps.`,
   cancelled: "The request was withdrawn (the user stopped the task).",
 };

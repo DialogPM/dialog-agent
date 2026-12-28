@@ -195,7 +195,7 @@ fn decrypt_state(params: &GroupSecretParams, st: StateDto) -> DecryptedState {
 /// members by handing out a blob that does not open.
 fn settings_to_apply(read: Option<SettingsBlob>, kept: Option<SettingsBlob>) -> SettingsBlob {
     read.unwrap_or_else(|| {
-        log::error!("group v2: the settings do not decrypt; keeping the ones stored here");
+        log::error!("group v2: the settings do not decrypt or are of an older state; keeping the ones stored here");
         kept.unwrap_or_default()
     })
 }
@@ -304,11 +304,22 @@ impl Inner {
             "members": list,
         });
         let r: Value = self.v2_call(&params, reqwest::Method::POST, "/v2/groups", Some(&body)).await?;
-        self.verify_v2_change(&params, &r);
+        self.require_v2_change(&params, &r, false)?;
         Ok((local_group_id(&key), key))
     }
 
-    /// Checks the server's signature on a change it returned (logged: the change is applied).
+    /// The answer to a change of ours must carry the change signed by the server (members sign
+    /// nothing, whatever their version: only the server's answers to this device are judged).
+    /// Without it the change does not count as made. The one answer without a signature is that
+    /// the group is gone with its last member, possible only when the change removes one.
+    fn require_v2_change(&self, params: &GroupSecretParams, r: &Value, removes_a_member: bool) -> Result<()> {
+        if (removes_a_member && r["deleted"] == json!(true)) || self.verify_v2_change(params, r) {
+            return Ok(());
+        }
+        Err(CoreError::new(ErrorCode::Forbidden, "the server's signature on the group change is not valid"))
+    }
+
+    /// Checks the server's signature on a change it returned.
     fn verify_v2_change(&self, params: &GroupSecretParams, r: &Value) -> bool {
         let (Some(change), Some(sig)) = (r["change"].as_str(), r["signature"].as_str()) else { return false };
         let ok = (|| {
@@ -329,18 +340,23 @@ impl Inner {
 
     /// Applies actions as us, retrying when the group moved on in between.
     async fn v2_modify(&self, group_id: &str, actions: Vec<Value>) -> Result<()> {
-        let params = self.v2_params(group_id)?;
-        let mut revision: i64 = self
+        let revision: i64 = self
             .db
             .borrow()
             .conn
             .query_row("SELECT revision FROM groups WHERE group_id = ?1", [group_id], |r| r.get(0))?;
+        self.v2_modify_from(group_id, revision, actions).await
+    }
+
+    /// `v2_modify` for a state just read from the server, at `revision`.
+    async fn v2_modify_from(&self, group_id: &str, mut revision: i64, actions: Vec<Value>) -> Result<()> {
+        let params = self.v2_params(group_id)?;
+        let removes = actions.iter().any(|a| a["type"] == "remove_member");
         for _ in 0..3 {
             let body = json!({ "revision": revision + 1, "actions": actions });
             match self.v2_request::<Value>(&params, reqwest::Method::PATCH, "/v2/groups", Some(&body)).await {
                 Ok(r) => {
-                    self.verify_v2_change(&params, &r);
-                    return Ok(());
+                    return self.require_v2_change(&params, &r, removes);
                 }
                 Err(ApiErrorOrNet::Api(e)) if e.status.as_u16() == 409 => {
                     revision = e.body["revision"].as_i64().ok_or_else(|| CoreError::internal("group revision conflict"))?;
@@ -371,6 +387,11 @@ impl Inner {
         if state.pending.contains(&me) && !state.members.iter().any(|m| m.0 == me) {
             self.v2_modify_from(group_id, state.revision, vec![json!({ "type": "accept_pending" })]).await?;
             state = self.v2_state(&params).await?;
+        }
+        // Rules of an older state than one already applied are not taken back (nor are the
+        // attributes, `apply_group_state`).
+        if state.revision < self.group_revision_seen(group_id)? {
+            state.settings = None;
         }
         let kept = if state.settings.is_none() { self.group_row(group_id)?.map(|g| g.settings_blob()) } else { None };
         let settings = settings_to_apply(state.settings.take(), kept);
@@ -404,14 +425,6 @@ impl Inner {
             m.call_link = None; // and call links
         }
         self.apply_group_state(group_id, &dto, md, true).await
-    }
-
-    async fn v2_modify_from(&self, group_id: &str, revision: i64, actions: Vec<Value>) -> Result<()> {
-        self.db
-            .borrow()
-            .conn
-            .execute("UPDATE groups SET revision = ?2 WHERE group_id = ?1", rusqlite::params![group_id, revision])?;
-        self.v2_modify(group_id, actions).await
     }
 
     fn mark_group_left(&self, group_id: &str) -> Result<()> {
@@ -497,7 +510,7 @@ impl Inner {
         self.attest_local(gid, |a| {
             a.tofu = false;
             a.revision = rev;
-            a.members.remove(account_id);
+            a.remove_by_admin(account_id);
         })?;
         // The removed member is told too (it learns it is out when its sync is refused).
         let id = self.broadcast_group_control(gid, GroupChange::MemberRemoved { account: account_id.to_string() }, &[account_id.to_string()])?;
@@ -526,13 +539,16 @@ impl Inner {
     pub(super) async fn put_group_messages_any(&self, group_id: &str, req: &GroupSendReq) -> std::result::Result<Value, ApiErrorOrNet> {
         let s = self.session().map_err(ApiErrorOrNet::Net)?;
         if self.is_group_v2(group_id) {
-            let body = json!({
+            let mut body = json!({
                 "group_id": group_id,
                 "timestamp": req.timestamp,
                 "online": req.online,
                 "content": req.content,
                 "recipients": req.recipients,
             });
+            if req.quiet {
+                body["quiet"] = json!(true);
+            }
             s.api.send_json(reqwest::Method::PUT, "/v2/groups/messages", Some(&body)).await
         } else {
             s.api.put_group_messages(group_id, req).await

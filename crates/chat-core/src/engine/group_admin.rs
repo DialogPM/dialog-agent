@@ -570,7 +570,7 @@ mod tests {
             .execute("INSERT INTO conversations (id, kind, group_id, created_at, updated_at, accepted) VALUES ('g', 'group', ?1, 0, 0, 1)", [GROUP])
             .unwrap();
         let list = [(MEMBER.to_string(), "member".to_string()), (ADMIN.to_string(), "admin".to_string())].into_iter().collect();
-        db.kv_set_json(&format!("group_attested:{GROUP}"), &crate::engine::attest::Attested { revision: 1, members: list, tofu: false }).unwrap();
+        db.kv_set_json(&format!("group_attested:{GROUP}"), &crate::engine::attest::Attested { revision: 1, members: list, ..Default::default() }).unwrap();
     }
 
     fn insert_message(i: &Inner, id: &str, sender: &str, outgoing: bool, sent_at: i64) {
