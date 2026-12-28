@@ -143,6 +143,12 @@ error_kinds! {
     PayloadTooLarge => "payload_too_large",
     /// The details hidden in a photo or video could not be removed: it was not sent.
     MediaMetadata => "media_metadata",
+    /// The proxy set for the connection cannot be reached.
+    ProxyUnreachable => "proxy_unreachable",
+    /// The proxy refused the name or the password.
+    ProxyAuthFailed => "proxy_auth_failed",
+    /// The proxy answers, but cannot reach the server through it.
+    ProxyServerUnreachable => "proxy_server_unreachable",
     NotLoggedIn => "not_logged_in",
     UntrustedIdentity => "untrusted_identity",
     TotpRequired => "totp_required",
@@ -1299,7 +1305,7 @@ mod tests {
                 C::DifferentServer | C::Conflict | C::Gone | C::PayloadTooLarge | C::NotLoggedIn | C::UntrustedIdentity | C::TotpRequired | C::InvalidTotp | C::ProfileNameRequired | C::WeakPassword => true,
                 C::ApprovalRequired | C::LoginDenied | C::Banned | C::NoDevices | C::AccountGone | C::ConferenceFull | C::ConferenceEnded | C::ConferenceCancelled | C::ConferenceNotOpen => true,
                 C::RecordingNotAllowed | C::CallLinkEnded | C::AliasLimit | C::AssistantKeyRejected | C::AssistantUnreachable | C::AssistantBadUrl | C::KeystoreUnavailable | C::KeyMismatch => true,
-                C::MediaMetadata | C::NotSupported | C::Internal => true,
+                C::MediaMetadata | C::ProxyUnreachable | C::ProxyAuthFailed | C::ProxyServerUnreachable | C::NotSupported | C::Internal => true,
             }
         }
         let all = [
@@ -1307,7 +1313,7 @@ mod tests {
             C::DifferentServer, C::Conflict, C::Gone, C::PayloadTooLarge, C::NotLoggedIn, C::UntrustedIdentity, C::TotpRequired, C::InvalidTotp, C::ProfileNameRequired, C::WeakPassword,
             C::ApprovalRequired, C::LoginDenied, C::Banned, C::NoDevices, C::AccountGone, C::ConferenceFull, C::ConferenceEnded, C::ConferenceCancelled, C::ConferenceNotOpen,
             C::RecordingNotAllowed, C::CallLinkEnded, C::AliasLimit, C::AssistantKeyRejected, C::AssistantUnreachable, C::AssistantBadUrl, C::KeystoreUnavailable, C::KeyMismatch,
-            C::MediaMetadata, C::NotSupported, C::Internal,
+            C::MediaMetadata, C::ProxyUnreachable, C::ProxyAuthFailed, C::ProxyServerUnreachable, C::NotSupported, C::Internal,
         ];
         let mut kinds = HashSet::new();
         for c in all {
