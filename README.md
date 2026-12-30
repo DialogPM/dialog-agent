@@ -519,6 +519,10 @@ storage), from github.com/DialogPM/desktop. Tests: `cargo test -p dialog-agent -
 `(cd claude-code && npm install && npm test)`. The end-to-end tests need a Dialog server and run
 from the main repository.
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md); a first pull request asks you to sign the [CLA](CLA.md).
+
 ## License
 
 AGPL-3.0-only (see `LICENSE`), like the Dialog apps whose engine this includes.
